@@ -129,6 +129,8 @@ struct ReplicationManager::Impl {
   // Slave-side state and worker thread.
   mutable std::mutex replica_mu;
   std::condition_variable replica_cv;
+  std::mutex apply_mu;
+  std::condition_variable apply_cv;
   std::string master_host;
   uint16_t master_port{0};
   std::string connected_master_repl_id;
@@ -375,27 +377,22 @@ struct ReplicationManager::Impl {
     }
 
     const size_t shard = executor.ShardForKey(op.key);
-    std::mutex done_mu;
-    std::condition_variable done_cv;
     bool done = false;
     storage::StorageStatus result = storage::StorageStatus::Ok();
 
-    bool submitted =
-        executor.Submit(config.replica_producer_id, shard,
-                        [this, &op, &master_id, seq_end, &done_mu, &done_cv, &done, &result]() {
-                          result = storage.ApplyReplicatedOp(op, master_id, seq_end);
-                          {
-                            std::lock_guard<std::mutex> lk(done_mu);
-                            done = true;
-                          }
-                          done_cv.notify_one();
-                        });
+    bool submitted = executor.Submit(config.replica_producer_id, shard,
+                                     [this, &op, &master_id, seq_end, &done, &result]() {
+                                       result = storage.ApplyReplicatedOp(op, master_id, seq_end);
+                                       std::lock_guard<std::mutex> lk(apply_mu);
+                                       done = true;
+                                       apply_cv.notify_one();
+                                     });
     if (!submitted) {
       return storage::StorageStatus::IoError("ShardExecutor is stopping");
     }
 
-    std::unique_lock<std::mutex> lk(done_mu);
-    done_cv.wait(lk, [&done]() { return done; });
+    std::unique_lock<std::mutex> lk(apply_mu);
+    apply_cv.wait(lk, [&done]() { return done; });
     return result;
   }
 

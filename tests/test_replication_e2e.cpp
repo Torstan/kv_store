@@ -417,4 +417,82 @@ KV_TEST(OneMasterMultipleSlavesReadOnlyAndPromotion) {
   EXPECT_EQ(sc2.Command({"GET", "after_promote"}), "$3\r\nyes\r\n");
 }
 
+KV_TEST(HighThroughputIncrementalReplay) {
+  kvstore::test::TempDir m_dir("repl_burst_m");
+  kvstore::test::TempDir s_dir("repl_burst_s");
+
+  ServerNode master;
+  ASSERT_TRUE(master.Start(m_dir.Path()));
+  ServerNode slave;
+  ASSERT_TRUE(slave.Start(s_dir.Path(), "127.0.0.1", master.port));
+  ASSERT_TRUE(WaitReplicaCaughtUp(master.port, slave.port));
+
+  constexpr int kWriters = 2;
+  constexpr int kBatchesPerWriter = 80;
+  constexpr int kBatchSize = 64;
+  constexpr int kCounterKeys = 16;
+
+  std::atomic<bool> write_ok{true};
+  std::atomic<bool> stop_reader{false};
+  std::thread reader([&]() {
+    TcpRespClient rc;
+    if (!rc.Connect(slave.port)) return;
+    int i = 0;
+    while (!stop_reader.load(std::memory_order_acquire)) {
+      (void)rc.Command({"GET", "cnt_" + std::to_string(i++ % kCounterKeys)});
+    }
+  });
+
+  std::vector<std::thread> writers;
+  writers.reserve(kWriters);
+  for (int w = 0; w < kWriters; ++w) {
+    writers.emplace_back([&, w]() {
+      TcpRespClient wc;
+      if (!wc.Connect(master.port)) {
+        write_ok.store(false, std::memory_order_release);
+        return;
+      }
+      for (int b = 0; b < kBatchesPerWriter; ++b) {
+        std::string pipe;
+        for (int j = 0; j < kBatchSize; ++j) {
+          const int idx = (w * kBatchSize + b * kBatchSize + j) % kCounterKeys;
+          pipe += TcpRespClient::EncodeCmd({"INCRBY", "cnt_" + std::to_string(idx), "1"});
+        }
+        if (!wc.SendRaw(pipe)) {
+          write_ok.store(false, std::memory_order_release);
+          return;
+        }
+        std::string reply;
+        for (int j = 0; j < kBatchSize; ++j) {
+          if (!wc.ReadReply(&reply) || reply.empty() || reply[0] != ':') {
+            write_ok.store(false, std::memory_order_release);
+            return;
+          }
+        }
+      }
+    });
+  }
+  for (auto& t : writers) t.join();
+  stop_reader.store(true, std::memory_order_release);
+  reader.join();
+  ASSERT_TRUE(write_ok.load(std::memory_order_acquire));
+
+  ASSERT_TRUE(WaitReplicaCaughtUp(master.port, slave.port, 10000));
+
+  TcpRespClient mc, sc;
+  ASSERT_TRUE(mc.Connect(master.port));
+  ASSERT_TRUE(sc.Connect(slave.port));
+  int64_t total = 0;
+  for (int i = 0; i < kCounterKeys; ++i) {
+    std::string k = "cnt_" + std::to_string(i);
+    std::string mv = mc.Command({"GET", k});
+    std::string sv = sc.Command({"GET", k});
+    EXPECT_EQ(sv, mv);
+    std::string val = UnwrapBulk(sv);
+    ASSERT_TRUE(!val.empty());
+    total += std::stoll(val);
+  }
+  EXPECT_EQ(total, static_cast<int64_t>(kWriters * kBatchesPerWriter * kBatchSize));
+}
+
 KV_TEST_MAIN()
