@@ -44,7 +44,7 @@ TCP Client
 
 ## Verification Entrypoints
 
-- Full build + unit, E2E & Redis Tcl tests: `make test`
+- **Pre-commit Gate**: Before committing code, run `make test` from the repository root and confirm all tests pass. `make test` builds the project and executes all test cases via CTest (`test_encoding`, `test_mpsc_queue`, `test_resp`, `test_storage`, `test_shard_executor`, `test_server_e2e`, and `redis_unit_tests`; excludes `make lint`).
 - Standalone Redis 6.0 Tcl compatibility suite: `make test-redis` (or `bash tests/redis/run_unit_tests.sh <host> <port>`)
-- Sanitizer suites: `make test-asan`, `make test-tsan`
+- Sanitizer suites: `make test-asan`, `make test-ubsan`, `make test-tsan`
 - Format & static analysis: `make lint`
