@@ -44,6 +44,7 @@ TCP Client
 
 ## Verification Entrypoints
 
-- Full build + unit & E2E tests: `make test`
+- Full build + unit, E2E & Redis Tcl tests: `make test`
+- Standalone Redis 6.0 Tcl compatibility suite: `make test-redis` (or `bash tests/redis/run_unit_tests.sh <host> <port>`)
 - Sanitizer suites: `make test-asan`, `make test-tsan`
 - Format & static analysis: `make lint`

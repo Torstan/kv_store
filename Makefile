@@ -5,7 +5,7 @@ CLANG_FORMAT ?= $(shell command -v clang-format 2>/dev/null || echo /opt/homebre
 CLANG_TIDY ?= $(shell command -v clang-tidy 2>/dev/null || echo /opt/homebrew/opt/llvm/bin/clang-tidy)
 SRC_FILES := $(shell find src tests -type f \( -name '*.h' -o -name '*.cpp' \) | sort)
 
-.PHONY: all configure test format lint test-asan test-ubsan test-tsan clean
+.PHONY: all configure test test-redis format lint test-asan test-ubsan test-tsan clean
 
 configure:
 	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE)
@@ -15,6 +15,9 @@ all: configure
 
 test: all
 	ctest --test-dir $(BUILD_DIR) --output-on-failure
+
+test-redis: all
+	bash tests/redis/run_local_unit_tests.sh $(BUILD_DIR)/kvstore_server
 
 format:
 	$(CLANG_FORMAT) -i $(SRC_FILES)

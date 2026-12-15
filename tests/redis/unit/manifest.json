@@ -1,0 +1,187 @@
+{
+  "redis_target": "6.0",
+  "reference_source": "Ported from /Users/ginobili/code/self/cache_server/tests/redis (Redis 6.2 filtered subset) and expanded for kvstore_server v1 (26 Redis 6.0 commands).",
+  "supported_commands": [
+    "ping",
+    "del",
+    "exists",
+    "type",
+    "expire",
+    "ttl",
+    "get",
+    "set",
+    "mget",
+    "incrby",
+    "hset",
+    "hget",
+    "hdel",
+    "hgetall",
+    "lpush",
+    "rpush",
+    "lpop",
+    "lrange",
+    "sadd",
+    "srem",
+    "sismember",
+    "smembers",
+    "zadd",
+    "zrem",
+    "zscore",
+    "zrange"
+  ],
+  "out_of_scope_v1": {
+    "decision_ref": "DECISIONS.md#d003-deferred-background-compaction-gc-and-scoped-v1-command-surface",
+    "examples": [
+      "SET NX/XX/GET/KEEPTTL/EXAT/PXAT options",
+      "INCR/DECR/DECRBY/INCRBYFLOAT/APPEND/STRLEN/SETNX/GETSET/MSET",
+      "PTTL/PEXPIRE/PERSIST/EXPIREAT/SETEX/PSETEX/SCAN/KEYS/RENAME/DBSIZE/FLUSHDB/SELECT",
+      "HMSET/HMGET/HKEYS/HVALS/HINCRBY/HSTRLEN/HEXISTS/HLEN",
+      "SCARD/SMISMEMBER/SPOP/SRANDMEMBER/SINTER/SUNION/SDIFF",
+      "ZCARD/ZRANK/ZREVRANK/ZCOUNT/ZINCRBY/ZRANGE BYSCORE|BYLEX|REV|LIMIT",
+      "MULTI/EXEC/WATCH/LUA/PUBSUB/ACL/REPLICATION/CONFIG/DEBUG"
+    ]
+  },
+  "files": {
+    "keyspace.tcl": {
+      "ported_from_cache_server": [
+        "DEL against a single item",
+        "Vararg DEL",
+        "EXISTS",
+        "Zero length value in key. SET/GET/EXISTS"
+      ],
+      "added_for_kvstore_v1": [
+        "PING without arguments returns PONG",
+        "PING with argument echoes bulk string",
+        "PING wrong number of arguments",
+        "DEL with duplicate keys counts once",
+        "DEL removes all compound data types",
+        "EXISTS variadic and duplicate keys",
+        "TYPE reports none and all five data structures",
+        "Unknown command returns error and preserves connection",
+        "Generic commands reject wrong number of arguments"
+      ]
+    },
+    "expire.tcl": {
+      "ported_from_cache_server": [
+        "EXPIRE - It should be still possible to read 'x'",
+        "EXPIRE with empty string as TTL should report an error",
+        "SET with EX with big integer should report an error",
+        "SET with EX with smallest integer should report an error"
+      ],
+      "added_for_kvstore_v1": [
+        "TTL returns -2 if key does not exist",
+        "TTL returns -1 if key has no expire",
+        "EXPIRE against non existing key returns 0",
+        "EXPIRE sets and updates TTL on existing key",
+        "EXPIRE with zero or negative seconds deletes existing key immediately",
+        "EXPIRE works on compound data types",
+        "EXPIRE with non-integer TTL should report an error",
+        "SET with EX/PX zero, negative, or non-integer reports error",
+        "SET overwriting volatile key clears TTL",
+        "Passive expiration hides expired string key",
+        "Passive expiration isolates old compound subkeys on recreate",
+        "EXPIRE and TTL reject wrong number of arguments"
+      ]
+    },
+    "type/string.tcl": {
+      "ported_from_cache_server": [
+        "SET and GET an item",
+        "SET and GET an empty item",
+        "Very big payload in GET/SET",
+        "Very big payload random access",
+        "MGET against non existing key",
+        "MGET against non-string key",
+        "Extended SET can detect syntax errors",
+        "Extended SET EX option",
+        "Extended SET PX option"
+      ],
+      "added_for_kvstore_v1": [
+        "SET and GET binary-safe values with spaces and CRLF",
+        "MGET preserves order across multiple shards and duplicate keys",
+        "SET overwrites non-string key cleanly",
+        "GET against non-string key returns WRONGTYPE",
+        "String commands reject wrong number of arguments"
+      ]
+    },
+    "type/incr.tcl": {
+      "ported_from_cache_server": [
+        "INCRBY over 32bit value with over 32bit increment"
+      ],
+      "added_for_kvstore_v1": [
+        "INCRBY against non existing key",
+        "INCRBY against key created by incrby itself",
+        "INCRBY against key originally set with SET",
+        "INCRBY over 32bit value",
+        "INCRBY negative delta over 32bit value yields negative result",
+        "INCRBY fails against key with spaces (left)",
+        "INCRBY fails against key with spaces (right)",
+        "INCRBY fails against key with spaces (both)",
+        "INCRBY fails against non-integer value, empty value, or leading plus",
+        "INCRBY fails against non-integer delta",
+        "INCRBY detects 64-bit overflow and underflow",
+        "INCRBY preserves existing TTL",
+        "INCRBY fails against non-string key",
+        "INCRBY rejects wrong number of arguments"
+      ]
+    },
+    "type/hash.tcl": {
+      "ported_from_cache_server": [
+        "HGET against the small hash",
+        "HGET against the big hash",
+        "HGET against non existing key and field",
+        "HGETALL - small hash",
+        "HGETALL - big hash"
+      ],
+      "added_for_kvstore_v1": [
+        "HGETALL against non existing key",
+        "HSET insert, update, variadic, and duplicate fields",
+        "HSET and HGET with empty field and empty value",
+        "HDEL - more than a single value and duplicate args",
+        "HDEL - hash becomes empty before deleting all specified fields",
+        "HDEL against non existing key returns 0",
+        "Hash commands return WRONGTYPE against non-hash key",
+        "Hash commands reject wrong number of arguments"
+      ]
+    },
+    "type/list.tcl": {
+      "ported_from_cache_server": [],
+      "added_for_kvstore_v1": [
+        "LPUSH and RPUSH ordering with single and variadic arguments",
+        "LPOP pops from head and deletes key when empty",
+        "LRANGE positive, negative, clamped, and empty ranges",
+        "LRANGE rejects non-integer start or stop",
+        "List commands preserve empty elements and recreation after DEL",
+        "List commands return WRONGTYPE against non-list key",
+        "List commands reject wrong number of arguments"
+      ]
+    },
+    "type/set.tcl": {
+      "ported_from_cache_server": [
+        "Variadic SADD",
+        "SREM variadic version with more args needed to destroy the key"
+      ],
+      "added_for_kvstore_v1": [
+        "SADD deduplicates repeated members within one call",
+        "SISMEMBER against existing, missing member, and missing key",
+        "SMEMBERS against non existing key returns empty list",
+        "SREM deletes key when empty and handles duplicates or missing key",
+        "Set commands return WRONGTYPE against non-set key",
+        "Set commands reject wrong number of arguments"
+      ]
+    },
+    "type/zset.tcl": {
+      "ported_from_cache_server": [],
+      "added_for_kvstore_v1": [
+        "ZADD basic insert, variadic insert, score update, and duplicate member",
+        "ZADD supports negative floats, negative zero, inf, and -inf scores",
+        "ZADD rejects NaN, empty, whitespace, and invalid float atomically",
+        "ZSCORE against missing member and missing key returns nil",
+        "ZRANGE orders equal scores lexicographically and handles index bounds",
+        "ZRANGE WITHSCORES and syntax error handling",
+        "ZREM variadic removal, duplicates, and key deletion when empty",
+        "ZSet commands return WRONGTYPE against non-zset key",
+        "ZSet commands reject wrong number of arguments"
+      ]
+    }
+  }
+}

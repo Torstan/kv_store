@@ -191,4 +191,17 @@ if(KVSTORE_BUILD_TESTS)
   add_kvstore_test(test_storage tests/test_storage.cpp kvstore_storage)
   add_kvstore_test(test_shard_executor tests/test_shard_executor.cpp kvstore_runtime kvstore_command kvstore_storage)
   add_kvstore_test(test_server_e2e tests/test_server_e2e.cpp kvstore_server_lib)
+
+  find_program(BASH_EXECUTABLE bash)
+  find_program(TCLSH_EXECUTABLE tclsh)
+  if(NOT BASH_EXECUTABLE)
+    message(FATAL_ERROR "bash is required to run Redis unit tests")
+  endif()
+  if(NOT TCLSH_EXECUTABLE)
+    message(FATAL_ERROR "tclsh is required to run Redis unit tests")
+  endif()
+  add_test(NAME redis_unit_tests
+           COMMAND "${BASH_EXECUTABLE}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/redis/run_local_unit_tests.sh"
+                   "$<TARGET_FILE:kvstore_server>")
 endif()

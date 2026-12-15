@@ -52,11 +52,19 @@ See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](arch
 
 ## Verification & Benchmarking
 
+Full test runs require `bash` and `tclsh` in addition to the C++17 build toolchain.
+
 ```bash
-# Run full CTest suite (encoding, MPSC queue, RESP2, RocksDB storage, shard executor, E2E server)
+# Run full CTest suite (encoding, MPSC queue, RESP2, RocksDB storage, shard executor, E2E server, Redis Tcl unit tests)
 make test
 
-# Run AddressSanitizer + UBSan and ThreadSanitizer suites
+# Run Redis 6.0 Tcl compatibility unit tests standalone against an ephemeral kvstore_server instance
+make test-redis
+
+# Or run Redis Tcl unit tests against an already-running kvstore_server instance (test inventory: tests/redis/unit/manifest.json)
+bash tests/redis/run_unit_tests.sh 127.0.0.1 6379
+
+# Run AddressSanitizer + UBSan and ThreadSanitizer suites (including redis_unit_tests)
 make test-asan
 make test-tsan
 
