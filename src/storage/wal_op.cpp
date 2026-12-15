@@ -113,6 +113,37 @@ void EncodeWalOp(const WalOp& op, std::string* out) {
   }
 }
 
+void EncodeHSetWalOp(uint64_t write_ts_ms, std::string_view key, const FieldValueView* fields,
+                     size_t count, std::string* out) {
+  if (!out) return;
+  out->clear();
+  out->append(kWalOpMagic.data(), kWalOpMagic.size());
+  out->push_back(static_cast<char>(kWalOpFormatVersion));
+  out->push_back(static_cast<char>(static_cast<uint8_t>(WalOpType::kHSet)));
+  EncodeFixed64BE(write_ts_ms, out);
+  AppendLenPrefixed(key, out);
+  EncodeFixed32BE(static_cast<uint32_t>(count), out);
+  for (size_t i = 0; i < count; ++i) {
+    AppendLenPrefixed(fields[i].field, out);
+    AppendLenPrefixed(fields[i].value, out);
+  }
+}
+
+void EncodeSAddWalOp(uint64_t write_ts_ms, std::string_view key, const std::string_view* members,
+                     size_t count, std::string* out) {
+  if (!out) return;
+  out->clear();
+  out->append(kWalOpMagic.data(), kWalOpMagic.size());
+  out->push_back(static_cast<char>(kWalOpFormatVersion));
+  out->push_back(static_cast<char>(static_cast<uint8_t>(WalOpType::kSAdd)));
+  EncodeFixed64BE(write_ts_ms, out);
+  AppendLenPrefixed(key, out);
+  EncodeFixed32BE(static_cast<uint32_t>(count), out);
+  for (size_t i = 0; i < count; ++i) {
+    AppendLenPrefixed(members[i], out);
+  }
+}
+
 bool DecodeWalOp(std::string_view bytes, WalOp* out) {
   if (!out) return false;
   std::string_view view = bytes;

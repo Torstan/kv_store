@@ -2,7 +2,7 @@
 
 A C++17 persistent Redis-protocol (RESP2, Redis 6.0 semantics) KV server backed by **RocksDB** (Kvrocks-style data structure encoding) and **libco** (coroutine network I/O), with asynchronous master-slave replication.
 
-See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](architecture.html) for the interactive diagram, and [DECISIONS.md](DECISIONS.md) for key design decisions.
+See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](architecture.html) for the interactive diagram, [DECISIONS.md](DECISIONS.md) for key design decisions, and [docs/benchmark-report.md](docs/benchmark-report.md) for dual-platform benchmark methodology and results.
 
 ## Architecture Highlights
 
@@ -52,7 +52,7 @@ See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](arch
   --host 127.0.0.1 \
   --port 6379 \
   --db-path ./data_master \
-  --io-threads 2 \
+  --io-threads 4 \
   --rocksdb-threads 4 \
   --wal-ttl-seconds 3600 \
   --wal-size-limit-mb 512 \
@@ -90,6 +90,9 @@ make test-redis
 
 # Or run Redis Tcl unit tests against an already-running kvstore_server instance (test inventory: tests/redis/unit/manifest.json)
 bash tests/redis/run_unit_tests.sh 127.0.0.1 6379
+
+# Run black-box differential & SIGKILL chaos replication consistency verifier
+make verify-repl
 
 # Run AddressSanitizer + UBSan and ThreadSanitizer suites (including replication & redis_unit_tests)
 make test-asan

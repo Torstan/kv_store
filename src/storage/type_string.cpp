@@ -90,12 +90,19 @@ StorageStatus StorageEngine::Get(std::string_view key, std::optional<std::string
   if (!value) return StorageStatus::InvalidArgument("value output is null");
   value->reset();
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
+  rocksdb::PinnableSlice pinned;
+  rocksdb::Status rs = impl_->db->Get(rocksdb::ReadOptions(), impl_->metadata_cf,
+                                      rocksdb::Slice(key.data(), key.size()), &pinned);
+  if (rs.IsNotFound()) return StorageStatus::Ok();
+  if (!rs.ok()) return StorageStatus::IoError(rs.ToString());
+
+  const std::string_view raw(pinned.data(), pinned.size());
   Metadata meta;
-  std::string raw;
-  StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta, &raw);
-  if (s.is_not_found()) return StorageStatus::Ok();
-  if (!s.ok()) return s;
+  if (!Metadata::Decode(raw, &meta)) {
+    return StorageStatus::IoError("corrupted metadata record");
+  }
+  if (meta.IsExpired(impl_->NowMs())) return StorageStatus::Ok();
   if (meta.type != KeyType::kString) return StorageStatus::WrongType();
 
   uint64_t expire_ms = 0;
@@ -103,12 +110,12 @@ StorageStatus StorageEngine::Get(std::string_view key, std::optional<std::string
   if (!DecodeStringValue(raw, &expire_ms, &payload)) {
     return StorageStatus::IoError("corrupted string record");
   }
-  *value = std::string(payload);
+  value->emplace(payload.data(), payload.size());
   return StorageStatus::Ok();
 }
 
 StorageStatus StorageEngine::GetForMGet(std::string_view key, std::optional<std::string>* value) {
-  // Delegates to Get() which acquires db_mu shared_lock (no nested locking).
+  // Delegates to Get() which acquires db_mu LockShared (no nested locking).
   StorageStatus s = Get(key, value);
   if (s.is_wrong_type()) {
     value->reset();
@@ -117,9 +124,60 @@ StorageStatus StorageEngine::GetForMGet(std::string_view key, std::optional<std:
   return s;
 }
 
+void StorageEngine::GetBatch(const std::vector<std::string_view>& keys,
+                             std::vector<std::optional<std::string>>* values,
+                             std::vector<StorageStatus>* statuses, bool nil_on_wrongtype) {
+  if (!values || !statuses) return;
+  const size_t n = keys.size();
+  values->assign(n, std::nullopt);
+  statuses->assign(n, StorageStatus::Ok());
+  if (n == 0) return;
+
+  auto lk = impl_->db_mu.LockShared();
+  const uint64_t now_ms = impl_->NowMs();
+
+  std::vector<rocksdb::Slice> slices;
+  slices.reserve(n);
+  for (std::string_view k : keys) {
+    slices.emplace_back(k.data(), k.size());
+  }
+  std::vector<rocksdb::PinnableSlice> pinnables(n);
+  std::vector<rocksdb::Status> rs(n);
+  impl_->db->MultiGet(rocksdb::ReadOptions(), impl_->metadata_cf, n, slices.data(),
+                      pinnables.data(), rs.data(), /*sorted_input=*/false);
+
+  for (size_t i = 0; i < n; ++i) {
+    if (rs[i].IsNotFound()) continue;
+    if (!rs[i].ok()) {
+      (*statuses)[i] = StorageStatus::IoError(rs[i].ToString());
+      continue;
+    }
+    const std::string_view raw(pinnables[i].data(), pinnables[i].size());
+    Metadata meta;
+    if (!Metadata::Decode(raw, &meta)) {
+      (*statuses)[i] = StorageStatus::IoError("corrupted metadata record");
+      continue;
+    }
+    if (meta.IsExpired(now_ms)) continue;
+    if (meta.type != KeyType::kString) {
+      if (!nil_on_wrongtype) {
+        (*statuses)[i] = StorageStatus::WrongType();
+      }
+      continue;
+    }
+    uint64_t expire_ms = 0;
+    std::string_view payload;
+    if (!DecodeStringValue(raw, &expire_ms, &payload)) {
+      (*statuses)[i] = StorageStatus::IoError("corrupted string record");
+      continue;
+    }
+    (*values)[i].emplace(payload.data(), payload.size());
+  }
+}
+
 StorageStatus StorageEngine::Set(std::string_view key, std::string_view value,
                                  const SetOptions& opts) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   uint64_t expire_ms = 0;
   if (opts.ttl_ms.has_value()) {
     if (*opts.ttl_ms <= 0) {
@@ -134,8 +192,59 @@ StorageStatus StorageEngine::Set(std::string_view key, std::string_view value,
   return impl_->SetWithExpireAtInternal(key, value, expire_ms, nullptr);
 }
 
+void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
+                             std::vector<StorageStatus>* statuses) {
+  if (!statuses) return;
+  const size_t n = items.size();
+  statuses->assign(n, StorageStatus::Ok());
+  if (n == 0) return;
+
+  auto lk = impl_->db_mu.LockShared();
+  const uint64_t now_ms = impl_->NowMs();
+
+  rocksdb::WriteBatch batch;
+  std::string encoded;
+  char marker[kCompactSetLogBytes];
+  EncodeCompactSetLogData(now_ms, marker);
+  const rocksdb::Slice marker_slice(marker, sizeof(marker));
+  bool has_writes = false;
+
+  for (size_t i = 0; i < n; ++i) {
+    const auto& item = items[i];
+    uint64_t expire_ms = 0;
+    if (item.opts.ttl_ms.has_value()) {
+      if (*item.opts.ttl_ms <= 0) {
+        (*statuses)[i] = StorageStatus::InvalidArgument("ERR invalid expire time in set");
+        continue;
+      }
+      const uint64_t delta = static_cast<uint64_t>(*item.opts.ttl_ms);
+      expire_ms = (now_ms <= std::numeric_limits<uint64_t>::max() - delta)
+                      ? (now_ms + delta)
+                      : std::numeric_limits<uint64_t>::max();
+    }
+    encoded.clear();
+    EncodeStringValue(expire_ms, item.value, &encoded);
+    batch.Put(impl_->metadata_cf, rocksdb::Slice(item.key.data(), item.key.size()), encoded);
+    batch.PutLogData(marker_slice);
+    has_writes = true;
+  }
+
+  if (!has_writes) return;
+  rocksdb::Status ws = impl_->db->Write(rocksdb::WriteOptions(), &batch);
+  if (!ws.ok()) {
+    const StorageStatus io_err = StorageStatus::IoError(ws.ToString());
+    for (size_t i = 0; i < n; ++i) {
+      if ((*statuses)[i].ok()) {
+        (*statuses)[i] = io_err;
+      }
+    }
+    return;
+  }
+  impl_->NotifyWriteCommitted();
+}
+
 StorageStatus StorageEngine::IncrBy(std::string_view key, int64_t delta, int64_t* new_value) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->IncrByInternal(key, delta, new_value, nullptr);
 }
 

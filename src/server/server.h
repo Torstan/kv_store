@@ -17,7 +17,7 @@ namespace kvstore::server {
 struct ServerConfig {
   std::string host{"127.0.0.1"};
   uint16_t port{6379};
-  size_t io_threads{2};
+  size_t io_threads{4};
   size_t max_connections{4096};
 };
 

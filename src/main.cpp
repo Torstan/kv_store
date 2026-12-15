@@ -24,7 +24,7 @@ void PrintUsage(const char* prog) {
       << "  --host <addr>               Listen IPv4 address (default: 127.0.0.1)\n"
       << "  --port <port>               Listen TCP port (default: 6379)\n"
       << "  --db-path <path>            RocksDB directory path (default: ./data)\n"
-      << "  --io-threads <n>            libco I/O worker threads (default: 2)\n"
+      << "  --io-threads <n>            libco I/O worker threads (default: 4)\n"
       << "  --rocksdb-threads <n>       RocksDB shard worker threads (default: 4)\n"
       << "  --replicaof <host> <port>   Start as replica of <host>:<port>\n"
       << "  --wal-ttl-seconds <sec>     Archived WAL retention TTL in seconds (default: 3600)\n"

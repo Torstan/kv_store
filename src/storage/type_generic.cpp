@@ -79,7 +79,7 @@ StorageStatus StorageEngine::Impl::PExpireAtInternal(std::string_view key, uint6
 }
 
 StorageStatus StorageEngine::Delete(std::string_view key, bool* deleted) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->DeleteInternal(key, deleted, nullptr);
 }
 
@@ -87,7 +87,7 @@ StorageStatus StorageEngine::Exists(std::string_view key, bool* exists) {
   if (!exists) return StorageStatus::InvalidArgument("exists output is null");
   *exists = false;
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   Metadata meta;
   StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
@@ -101,7 +101,7 @@ StorageStatus StorageEngine::Type(std::string_view key, KeyType* type) {
   if (!type) return StorageStatus::InvalidArgument("type output is null");
   *type = KeyType::kNone;
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   Metadata meta;
   StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
@@ -115,7 +115,7 @@ StorageStatus StorageEngine::Expire(std::string_view key, int64_t ttl_seconds, b
   if (!updated) return StorageStatus::InvalidArgument("updated output is null");
   *updated = false;
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (ttl_seconds <= 0) {
     return impl_->DeleteInternal(key, updated, nullptr);
   }
@@ -137,7 +137,7 @@ StorageStatus StorageEngine::Ttl(std::string_view key, int64_t* ttl_seconds) {
   if (!ttl_seconds) return StorageStatus::InvalidArgument("ttl output is null");
   *ttl_seconds = -2;
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   Metadata meta;
   StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta);
   if (s.is_not_found()) {

@@ -171,13 +171,13 @@ StorageStatus StorageEngine::Impl::ZRemInternal(std::string_view key,
 
 StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreMember>& members,
                                   int64_t* added_count) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->ZAddInternal(key, members, added_count, nullptr);
 }
 
 StorageStatus StorageEngine::ZRem(std::string_view key, const std::vector<std::string>& members,
                                   int64_t* removed_count) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->ZRemInternal(key, members, removed_count, nullptr);
 }
 
@@ -186,7 +186,7 @@ StorageStatus StorageEngine::ZScore(std::string_view key, std::string_view membe
   if (!score) return StorageStatus::InvalidArgument("score output is null");
   score->reset();
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   Metadata meta;
   StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kZSet, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
@@ -212,7 +212,7 @@ StorageStatus StorageEngine::ZRange(std::string_view key, int64_t start, int64_t
   if (!out) return StorageStatus::InvalidArgument("out is null");
   out->clear();
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   Metadata meta;
   StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kZSet, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();

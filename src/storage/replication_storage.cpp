@@ -287,7 +287,7 @@ StorageStatus WalStream::NextBatch(WalEntry* out, bool* has_entry, bool* gap_det
     return StorageStatus::Ok();
   }
 
-  std::shared_lock<std::shared_mutex> lk(impl_->store->db_mu);
+  auto lk = impl_->store->db_mu.LockShared();
   if (!impl_->store->db) {
     return StorageStatus::IoError("storage engine is closed");
   }
@@ -303,12 +303,12 @@ StorageStatus WalStream::NextBatch(WalEntry* out, bool* has_entry, bool* gap_det
 }
 
 std::string StorageEngine::ReplId() const {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->self_repl_id;
 }
 
 StorageStatus StorageEngine::ResetReplId(std::string* new_id) {
-  std::unique_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockUnique();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
   std::string fresh = GenerateReplId();
@@ -332,7 +332,7 @@ StorageStatus StorageEngine::ResetReplId(std::string* new_id) {
 }
 
 uint64_t StorageEngine::LatestSequenceNumber() const {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return 0;
   return impl_->db->GetLatestSequenceNumber();
 }
@@ -341,7 +341,7 @@ StorageStatus StorageEngine::GetReplicaState(ReplicaPersistState* out) const {
   if (!out) return StorageStatus::InvalidArgument("out is null");
   *out = ReplicaPersistState{};
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
   std::string raw;
@@ -359,7 +359,7 @@ StorageStatus StorageEngine::GetReplicaState(ReplicaPersistState* out) const {
 
 StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view master_repl_id,
                                                uint64_t master_seq_end) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
   // Advance version_gen BEFORE ReadCompoundForWriteAt so newly created compound keys never
@@ -459,7 +459,7 @@ StorageStatus StorageEngine::CreateCheckpoint(const std::string& checkpoint_dir,
   }
   *out = CheckpointInfo{};
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
   std::error_code ec;
@@ -548,7 +548,7 @@ StorageStatus StorageEngine::SwapFromCheckpoint(const std::string& staging_dir,
   std::error_code ec;
 
   {
-    std::unique_lock<std::shared_mutex> lk(impl_->db_mu);
+    auto lk = impl_->db_mu.LockUnique();
     auto rollback_to_old = [&]() {
       impl_->CloseDbUnlocked();
       std::error_code r_ec;
@@ -630,7 +630,7 @@ StorageStatus StorageEngine::OpenWalStream(uint64_t start_seq, std::unique_ptr<W
     return StorageStatus::Ok();
   }
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
   auto stream_impl = std::make_unique<WalStream::Impl>();
@@ -658,8 +658,22 @@ StorageStatus StorageEngine::OpenWalStream(uint64_t start_seq, std::unique_ptr<W
 }
 
 bool StorageEngine::WaitForWriteAfter(uint64_t seq, uint32_t timeout_ms) const {
-  // Never acquire db_mu inside write_mu (eliminates AB-BA deadlock with WriteBatchWithOp).
   if (impl_->last_committed_seq.load(std::memory_order_acquire) > seq) {
+    return true;
+  }
+  struct WaiterGuard {
+    std::atomic<uint32_t>& count;
+    explicit WaiterGuard(std::atomic<uint32_t>& c) noexcept : count(c) {
+      count.fetch_add(1, std::memory_order_seq_cst);
+    }
+    ~WaiterGuard() noexcept { count.fetch_sub(1, std::memory_order_release); }
+  } guard(impl_->write_waiters);
+
+  // Never acquire db_mu inside write_mu (eliminates AB-BA deadlock with CommitWriteBatch).
+  // Pair an explicit seq_cst fence with NotifyWriteCommitted's seq_cst fence so Dekker ordering
+  // against RocksDB's release/acquire last_published_sequence_ holds under C++17 [atomics.fences].
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (LatestSequenceNumber() > seq) {
     return true;
   }
   std::unique_lock<std::mutex> lk(impl_->write_mu);
@@ -669,7 +683,7 @@ bool StorageEngine::WaitForWriteAfter(uint64_t seq, uint32_t timeout_ms) const {
 }
 
 StorageStatus StorageEngine::FlushAll() {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
   rocksdb::FlushOptions fopts;

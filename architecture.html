@@ -253,8 +253,8 @@
         <a href="#handshake" class="node-link">
           <rect x="44" y="178" width="294" height="78" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
           <text x="191" y="200" text-anchor="middle" font-size="13" class="svg-title">IoWorker 0 .. N-1 (src/server)</text>
-          <text x="191" y="218" text-anchor="middle" font-size="11" class="svg-sub">每连接独立协程 + FdWatcher + 复用 CoCond</text>
-          <text x="191" y="235" text-anchor="middle" font-size="11" class="svg-sub">持有 ProducerId = i · 完成队列 + Wakeup Pipe</text>
+          <text x="191" y="218" text-anchor="middle" font-size="11" class="svg-sub">每连接协程 + Pipeline 按分片聚批 (≤256)</text>
+          <text x="191" y="235" text-anchor="middle" font-size="11" class="svg-sub">8B SBO 任务 + 复用 CoCond + 完成队列/Pipe</text>
         </a>
 
         <rect x="378" y="178" width="280" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
@@ -264,7 +264,7 @@
 
         <rect x="698" y="178" width="336" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
         <text x="866" y="200" text-anchor="middle" font-size="13" class="svg-title">CommandDispatcher (src/command)</text>
-        <text x="866" y="218" text-anchor="middle" font-size="11" class="svg-sub">26 数据命令 + REPLICAOF/INFO/ROLE/PSYNC</text>
+        <text x="866" y="218" text-anchor="middle" font-size="11" class="svg-sub">零分配 CommandOp 分派 · 分片批执行 (D007)</text>
         <text x="866" y="235" text-anchor="middle" font-size="11" fill="var(--green)">从库写拦截(-READONLY) | PSYNC detach 移交</text>
 
         <!-- Runtime Layer Nodes -->
@@ -286,8 +286,8 @@
         <a href="#storage" class="node-link">
           <rect x="44" y="522" width="460" height="94" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.6"/>
           <text x="274" y="544" text-anchor="middle" font-size="13" class="svg-title">StorageEngine 门面与 WAL/Checkpoint (src/storage)</text>
-          <text x="274" y="562" text-anchor="middle" font-size="11" class="svg-sub">完全隐藏 RocksDB · WriteBatch + PutLogData(KVOS/KVOP) · shared_mutex 原子切库</text>
-          <text x="274" y="579" text-anchor="middle" font-size="11" class="svg-sub">共享 LRU Block Cache / Bloom · Flush 后即时裁剪归档 WAL · Checkpoint 精确 seq</text>
+          <text x="274" y="562" text-anchor="middle" font-size="11" class="svg-sub">64 条纹锁 + 无从库零锁写通知 · MultiGet/合并 WriteBatch (D007)</text>
+          <text x="274" y="579" text-anchor="middle" font-size="11" class="svg-sub">共享 LRU Cache/Bloom · KVOS 紧凑 WAL + Flush 即时裁剪 (D006)</text>
           <text x="274" y="598" text-anchor="middle" font-size="11" fill="var(--amber)">延后项：后台 CompactionFilter 清理孤儿 subkey (D003) · 级联/自动选主 (D005)</text>
         </a>
 
@@ -437,7 +437,7 @@
       </svg>
     </div>
     <div id="step-desc" class="step-box">
-      <strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code> 与输出缓冲可直接分配在协程栈上（零请求级堆分配）；多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）按分片分组后将 <code>remaining = 分片数</code>，最后一个分片回报时才触发 <code>Signal()</code>。
+      <strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code>、8 字节 SBO 任务上下文与输出缓冲可直接复用在协程栈上（零请求级堆分配）；连续 pipeline 窗口（至多 256 条）按分片聚批投递（最多 <code>M</code> 个任务、单次挂起）并由 RocksDB 线程合并为 <code>MultiGet</code> / 合并 <code>WriteBatch</code>，全部回传后按原请求顺序刷出响应。
     </div>
   </section>
 
@@ -473,7 +473,7 @@
 
         <rect x="480" y="34" width="170" height="56" rx="6" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.5"/>
         <text x="565" y="56" text-anchor="middle" font-size="11" class="svg-title">head_block (64 slots)</text>
-        <text x="565" y="73" text-anchor="middle" font-size="10" class="svg-sub">committed[slot] seq_cst 读取</text>
+        <text x="565" y="73" text-anchor="middle" font-size="10" class="svg-sub">committed[slot] acquire 读取</text>
 
         <rect x="690" y="34" width="170" height="56" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
         <text x="775" y="56" text-anchor="middle" font-size="11" class="svg-title">tail_block (64 slots)</text>
@@ -559,6 +559,7 @@
       <a href="src/storage/replication_storage.cpp">src/storage/replication_storage.cpp</a>
       <a href="DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata">DECISIONS.md#D001</a>
       <a href="DECISIONS.md#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding">DECISIONS.md#D006</a>
+      <a href="DECISIONS.md#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis">DECISIONS.md#D007</a>
     </div>
   </section>
 
@@ -697,10 +698,10 @@
   const groups = document.querySelectorAll('.seq-step');
   const desc = document.getElementById('step-desc');
   const texts = {
-    0: '<strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code> 与输出缓冲可直接分配在协程栈上（零请求级堆分配）；多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）按分片分组后将 <code>remaining = 分片数</code>，最后一个分片回报时才触发 <code>Signal()</code>。',
-    1: '<strong>① 收包与解析：</strong>Connection 协程使用非阻塞 <code>::read</code> 读取字节流；遇到 <code>EAGAIN</code> 时通过持久化 <code>co::FdWatcher::waitRead</code> 让出协程，不启用全局 syscall hook。<code>RespParser::TryPop</code> 一次性解析读缓冲中的多条 pipeline 命令。',
-    2: '<strong>② 分片投递与挂起：</strong><code>CommandDispatcher::Classify</code> 区分 <code>kLocal</code>、<code>kSingleKey</code> 和 <code>kMultiKey</code>。单 key 命令以 <code>producer_id = worker_id</code> 无锁入队到 <code>ShardForKey(key)</code>，随后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 挂起。',
-    3: '<strong>③ RocksDB 执行与回传：</strong>RocksDB Worker <code>s</code> 独占消费分片队列 <code>s</code>，顺序执行 <code>StorageEngine</code> 读写与原子 <code>WriteBatch</code>，完成后以 <code>producer_id = s</code> 将 <code>&amp;PendingRequest</code> 推入源 <code>IoWorker</code> 的完成队列，并经由原子合并标志向 wakeup pipe 写 1 字节。',
+    0: '<strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code>、8 字节 SBO 任务上下文与输出缓冲可直接复用在协程栈上（零请求级堆分配）；连续 pipeline 窗口（至多 256 条）按分片聚批投递（最多 <code>M</code> 个任务、单次挂起）并由 RocksDB 线程合并为 <code>MultiGet</code> / 合并 <code>WriteBatch</code>，全部回传后按原请求顺序刷出响应。',
+    1: '<strong>① 收包与解析：</strong>Connection 协程使用非阻塞 <code>::read</code> 读取字节流；遇到 <code>EAGAIN</code> 时通过持久化 <code>co::FdWatcher::waitRead</code> 让出协程，不启用全局 syscall hook。<code>RespParser::TryPop</code> 一次性解析读缓冲中至多 256 条 pipeline 命令。',
+    2: '<strong>② 分片投递与挂起：</strong><code>CommandDispatcher::Classify</code>（零分配 <code>CommandOp</code>）区分本地、单 key 与多 key 命令。连续单 key 窗口按 <code>ShardForKey(key)</code> 聚批为 ≤M 个 8B SBO 任务入队，随后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 挂起一次。',
+    3: '<strong>③ RocksDB 执行与回传：</strong>RocksDB Worker <code>s</code> 独占消费分片队列 <code>s</code>，通过 <code>ExecuteSingleKeyShardBatch</code> 与 64 条纹共享锁执行 <code>MultiGet</code> / 合并 <code>WriteBatch</code>（无从库时 <code>NotifyWriteCommitted</code> 零锁跳过），完成后推入源 <code>IoWorker</code> 完成队列并合并写 wakeup pipe。',
     4: '<strong>④ 唤醒协程与刷写响应：</strong><code>IoWorker</code> 同线程上的 <code>DispatcherCoroutine</code> 从 wakeup pipe 醒来，排空完成队列，递减 <code>remaining</code> 至 0 时调用 <code>CoCond::Signal()</code> 恢复连接协程；连接协程将本批响应通过非阻塞 <code>WriteAll</code> + <code>waitWrite</code> 刷回客户端。'
   };
   buttons.forEach(btn => {

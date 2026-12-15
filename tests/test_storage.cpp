@@ -453,4 +453,127 @@ KV_TEST(CompoundPrefixScanBoundariesAndLargeHashGetAll) {
   EXPECT_EQ(zr_out[1].member, std::string("za2"));
 }
 
+KV_TEST(BatchReadWriteApisDuplicateKeysWrongTypeAndHSetOverwritePersistence) {
+  kvstore::test::TempDir dir("kv_batch_apis");
+  FakeClock clock;
+  clock.AdvanceMs(5000000ULL);
+
+  {
+    auto db = OpenTestDb(dir.Path(), &clock);
+    ASSERT_TRUE(db != nullptr);
+
+    // 1. SetBatch with distinct keys, repeated key (last write wins), valid TTL, and invalid TTL.
+    SetOptions valid_ttl;
+    valid_ttl.ttl_ms = 5000;
+    SetOptions bad_ttl;
+    bad_ttl.ttl_ms = 0;
+    std::vector<SetBatchItem> set_items = {
+        {"k1", "v1", {}},
+        {"k2", "v2_old", {}},
+        {"k2", "v2_new", {}},
+        {"k_ttl", "alive", valid_ttl},
+        {"k_bad", "ignored", bad_ttl},
+    };
+    std::vector<StorageStatus> statuses;
+    db->SetBatch(set_items, &statuses);
+    ASSERT_TRUE(statuses.size() == 5);
+    EXPECT_TRUE(statuses[0].ok());
+    EXPECT_TRUE(statuses[1].ok());
+    EXPECT_TRUE(statuses[2].ok());
+    EXPECT_TRUE(statuses[3].ok());
+    EXPECT_EQ(statuses[4].code, StatusCode::kInvalidArgument);
+
+    // 2. GetBatch (plain vs nil_on_wrongtype) + expiration check.
+    int64_t added = 0;
+    ASSERT_TRUE(db->HSetSingle("hash_k", "f1", "hv1", &added).ok());
+    EXPECT_EQ(added, int64_t{1});
+
+    std::vector<std::optional<std::string>> vals;
+    db->GetBatch({"k1", "k2", "k_ttl", "k_bad", "hash_k"}, &vals, &statuses, false);
+    ASSERT_TRUE(vals.size() == 5);
+    ASSERT_TRUE(statuses.size() == 5);
+    EXPECT_EQ(*vals[0], std::string("v1"));
+    EXPECT_EQ(*vals[1], std::string("v2_new"));
+    EXPECT_EQ(*vals[2], std::string("alive"));
+    EXPECT_FALSE(vals[3].has_value());
+    EXPECT_EQ(statuses[4].code, StatusCode::kWrongType);
+
+    db->GetBatch({"k1", "hash_k"}, &vals, &statuses, /*nil_on_wrongtype=*/true);
+    EXPECT_TRUE(statuses[1].ok());
+    EXPECT_FALSE(vals[1].has_value());
+
+    // 3. HSetBatch with repeated keys in the same batch, WrongType, and existing-field overwrite
+    // (which skips metadata_cf rewrite when added == 0).
+    std::vector<FieldValueView> fvs = {
+        {"f1", "hv1_updated"},  // overwrite existing field on hash_k -> added 0
+        {"f2", "hv2"},          // add new field on hash_k (repeated key!) -> added 1
+        {"f2", "hv2_final"},    // overwrite just-added field on hash_k (repeated key!) -> added 0
+        {"a", "1"},             // new hash h_new
+        {"x", "y"},             // WrongType on k1 (String)
+    };
+    std::vector<HSetBatchItem> hitems = {
+        {"hash_k", &fvs[0], 1}, {"hash_k", &fvs[1], 1}, {"hash_k", &fvs[2], 1},
+        {"h_new", &fvs[3], 1},  {"k1", &fvs[4], 1},
+    };
+    std::vector<int64_t> added_counts;
+    db->HSetBatch(hitems, &added_counts, &statuses);
+    ASSERT_TRUE(added_counts.size() == 5);
+    ASSERT_TRUE(statuses.size() == 5);
+    EXPECT_TRUE(statuses[0].ok());
+    EXPECT_EQ(added_counts[0], int64_t{0});
+    EXPECT_TRUE(statuses[1].ok());
+    EXPECT_EQ(added_counts[1], int64_t{1});
+    EXPECT_TRUE(statuses[2].ok());
+    EXPECT_EQ(added_counts[2], int64_t{0});
+    EXPECT_TRUE(statuses[3].ok());
+    EXPECT_EQ(added_counts[3], int64_t{1});
+    EXPECT_EQ(statuses[4].code, StatusCode::kWrongType);
+
+    // 4. HGetBatch across hit, miss, and WrongType.
+    db->HGetBatch({{"hash_k", "f1"}, {"hash_k", "f2"}, {"hash_k", "missing"}, {"k1", "f1"}}, &vals,
+                  &statuses);
+    ASSERT_TRUE(vals.size() == 4);
+    EXPECT_EQ(*vals[0], std::string("hv1_updated"));
+    EXPECT_EQ(*vals[1], std::string("hv2_final"));
+    EXPECT_FALSE(vals[2].has_value());
+    EXPECT_EQ(statuses[3].code, StatusCode::kWrongType);
+
+    // 5. SAddBatch with repeated keys & SIsMemberBatch.
+    std::vector<std::string_view> mems = {"m1", "m1", "m2", "m3"};
+    std::vector<SAddBatchItem> sitems = {
+        {"s1", &mems[0], 1},
+        {"s1", &mems[1], 1},  // duplicate member on repeated key -> added 0
+        {"s1", &mems[2], 1},  // new member on repeated key -> added 1
+        {"k1", &mems[3], 1},  // WrongType
+    };
+    db->SAddBatch(sitems, &added_counts, &statuses);
+    EXPECT_EQ(added_counts[0], int64_t{1});
+    EXPECT_EQ(added_counts[1], int64_t{0});
+    EXPECT_EQ(added_counts[2], int64_t{1});
+    EXPECT_EQ(statuses[3].code, StatusCode::kWrongType);
+
+    std::vector<bool> members_out;
+    db->SIsMemberBatch({{"s1", "m1"}, {"s1", "m2"}, {"s1", "nope"}, {"k1", "m1"}}, &members_out,
+                       &statuses);
+    EXPECT_TRUE(members_out[0]);
+    EXPECT_TRUE(members_out[1]);
+    EXPECT_FALSE(members_out[2]);
+    EXPECT_EQ(statuses[3].code, StatusCode::kWrongType);
+  }
+
+  // Reopen DB and confirm metadata size + overwritten hash fields survived cleanly.
+  {
+    auto db = OpenTestDb(dir.Path(), &clock);
+    ASSERT_TRUE(db != nullptr);
+    std::vector<FieldValue> all;
+    ASSERT_TRUE(db->HGetAll("hash_k", &all).ok());
+    EXPECT_EQ(all.size(), size_t{2});
+    std::optional<std::string> v;
+    ASSERT_TRUE(db->HGet("hash_k", "f1", &v).ok() && v.has_value());
+    EXPECT_EQ(*v, std::string("hv1_updated"));
+    ASSERT_TRUE(db->HGet("hash_k", "f2", &v).ok() && v.has_value());
+    EXPECT_EQ(*v, std::string("hv2_final"));
+  }
+}
+
 KV_TEST_MAIN()

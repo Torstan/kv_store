@@ -46,7 +46,16 @@ struct WalOp {
   std::vector<ScoreMember> score_members;
 };
 
+struct FieldValueView {
+  std::string_view field;
+  std::string_view value;
+};
+
 void EncodeWalOp(const WalOp& op, std::string* out);
+void EncodeHSetWalOp(uint64_t write_ts_ms, std::string_view key, const FieldValueView* fields,
+                     size_t count, std::string* out);
+void EncodeSAddWalOp(uint64_t write_ts_ms, std::string_view key, const std::string_view* members,
+                     size_t count, std::string* out);
 bool DecodeWalOp(std::string_view bytes, WalOp* out);
 
 }  // namespace kvstore::storage

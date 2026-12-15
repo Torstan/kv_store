@@ -407,8 +407,24 @@ class IoWorker {
     protocol::RespEncoder::AppendError(out_buf, "ERR unsupported admin command");
   }
 
-  void ExecuteCommand(const protocol::CommandArgs& cmd, const command::CommandRoute& route,
-                      co::CoCond& reply_cond, std::string* out_buf) {
+  struct SingleTaskCtx {
+    IoWorker* self{nullptr};
+    size_t shard{0};
+    const protocol::CommandArgs* cmd{nullptr};
+    command::CommandOp op{command::CommandOp::kUnknown};
+    std::string* reply{nullptr};
+    PendingRequest* req{nullptr};
+  };
+
+  struct ShardBatchTaskCtx {
+    IoWorker* self{nullptr};
+    size_t shard{0};
+    const std::vector<command::ShardBatchItem>* items{nullptr};
+    PendingRequest* req{nullptr};
+  };
+
+  void ExecuteBarrierCommand(const protocol::CommandArgs& cmd, const command::CommandRoute& route,
+                             co::CoCond& reply_cond, std::string* out_buf) {
     if (route.kind == command::RouteKind::kError) {
       out_buf->append(route.error_resp);
       return;
@@ -424,24 +440,6 @@ class IoWorker {
     if (replication_ && replication_->IsReplica() && route.is_write) {
       protocol::RespEncoder::AppendError(out_buf,
                                          "READONLY You can't write against a read only replica.");
-      return;
-    }
-    if (route.kind == command::RouteKind::kSingleKey) {
-      const size_t shard = executor_.ShardForKey(cmd.args[1]);
-      std::string reply;
-      PendingRequest req{&reply_cond, 1};
-      bool submitted = executor_.Submit(worker_id_, shard, [this, shard, &cmd, &reply, &req]() {
-        command::CommandDispatcher::ExecuteSingleKey(storage_, cmd, &reply);
-        PostCompletion(shard, &req);
-      });
-      if (!submitted) {
-        protocol::RespEncoder::AppendError(out_buf, "ERR server is shutting down");
-        return;
-      }
-      while (req.remaining > 0) {
-        reply_cond.Timedwait(-1);
-      }
-      out_buf->append(reply);
       return;
     }
 
@@ -478,6 +476,100 @@ class IoWorker {
                                                      out_buf);
   }
 
+  void ExecuteSingleKeyWindow(const std::vector<protocol::CommandArgs>& cmds,
+                              const std::vector<command::CommandRoute>& routes, size_t start,
+                              size_t end, co::CoCond& reply_cond, std::vector<std::string>& replies,
+                              std::vector<std::vector<command::ShardBatchItem>>& shard_buckets,
+                              std::vector<ShardBatchTaskCtx>& task_ctxs, std::string* out_buf) {
+    const size_t shard_count = shard_buckets.size();
+    for (size_t s = 0; s < shard_count; ++s) {
+      shard_buckets[s].clear();
+    }
+
+    const bool is_replica = replication_ && replication_->IsReplica();
+    size_t routed_count = 0;
+    size_t single_idx = 0;
+    size_t single_shard = 0;
+
+    for (size_t k = start; k < end; ++k) {
+      replies[k].clear();
+      const auto& route = routes[k];
+      if (route.kind == command::RouteKind::kError) {
+        replies[k].append(route.error_resp);
+        continue;
+      }
+      if (route.kind == command::RouteKind::kLocal) {
+        command::CommandDispatcher::ExecuteLocal(cmds[k], &replies[k]);
+        continue;
+      }
+      if (is_replica && route.is_write) {
+        protocol::RespEncoder::AppendError(&replies[k],
+                                           "READONLY You can't write against a read only replica.");
+        continue;
+      }
+      const size_t shard = executor_.ShardForKey(cmds[k].args[1]);
+      shard_buckets[shard].push_back(command::ShardBatchItem{&cmds[k], route.op, &replies[k]});
+      single_idx = k;
+      single_shard = shard;
+      ++routed_count;
+    }
+
+    if (routed_count == 1) {
+      PendingRequest req{&reply_cond, 1};
+      SingleTaskCtx ctx{
+          this, single_shard, &cmds[single_idx], routes[single_idx].op, &replies[single_idx], &req};
+      bool submitted = executor_.Submit(worker_id_, single_shard, [ctx_ptr = &ctx]() {
+        command::CommandDispatcher::ExecuteSingleKey(ctx_ptr->self->storage_, *ctx_ptr->cmd,
+                                                     ctx_ptr->op, ctx_ptr->reply);
+        ctx_ptr->self->PostCompletion(ctx_ptr->shard, ctx_ptr->req);
+      });
+      if (!submitted) {
+        protocol::RespEncoder::AppendError(&replies[single_idx], "ERR server is shutting down");
+      } else {
+        while (req.remaining > 0) {
+          reply_cond.Timedwait(-1);
+        }
+      }
+    } else if (routed_count > 1) {
+      size_t active_shards = 0;
+      for (size_t s = 0; s < shard_count; ++s) {
+        if (!shard_buckets[s].empty()) ++active_shards;
+      }
+      PendingRequest req{&reply_cond, active_shards};
+      for (size_t s = 0; s < shard_count; ++s) {
+        if (shard_buckets[s].empty()) continue;
+        task_ctxs[s] = ShardBatchTaskCtx{this, s, &shard_buckets[s], &req};
+        ShardBatchTaskCtx* ctx_ptr = &task_ctxs[s];
+        if (!executor_.Submit(worker_id_, s, [ctx_ptr]() {
+              command::CommandDispatcher::ExecuteSingleKeyShardBatch(ctx_ptr->self->storage_,
+                                                                     *ctx_ptr->items);
+              ctx_ptr->self->PostCompletion(ctx_ptr->shard, ctx_ptr->req);
+            })) {
+          --req.remaining;
+          for (const auto& item : shard_buckets[s]) {
+            protocol::RespEncoder::AppendError(item.out_resp, "ERR server is shutting down");
+          }
+        }
+      }
+      while (req.remaining > 0) {
+        reply_cond.Timedwait(-1);
+      }
+    }
+
+    size_t total_bytes = 0;
+    for (size_t k = start; k < end; ++k) {
+      total_bytes += replies[k].size();
+    }
+    if (out_buf->size() + total_bytes > out_buf->capacity()) {
+      const size_t grown = out_buf->capacity() * 2;
+      const size_t needed = out_buf->size() + total_bytes;
+      out_buf->reserve(needed > grown ? needed : grown);
+    }
+    for (size_t k = start; k < end; ++k) {
+      out_buf->append(replies[k]);
+    }
+  }
+
   void ConnectionCoroutine(int fd) {
     ConnHandle handle;
     live_conns_.insert(&handle);
@@ -490,61 +582,126 @@ class IoWorker {
     std::string out_buf;
     char read_buf[16 * 1024];
 
+    constexpr size_t kMaxPipelineBatch = 256;
+    std::vector<protocol::CommandArgs> batch_cmds;
+    std::vector<command::CommandRoute> batch_routes;
+    std::vector<std::string> batch_replies;
+    const size_t shard_count = executor_.ShardCount();
+    std::vector<std::vector<command::ShardBatchItem>> shard_buckets(shard_count);
+    std::vector<ShardBatchTaskCtx> task_ctxs(shard_count);
+
     while (!stopping_.load(std::memory_order_acquire)) {
       ssize_t n = ::read(fd, read_buf, sizeof(read_buf));
       if (n > 0) {
         parser.Feed(std::string_view(read_buf, static_cast<size_t>(n)));
 
-        out_buf.clear();
         bool protocol_error = false;
         bool handed_off = false;
+        bool write_failed = false;
+
         for (;;) {
-          protocol::CommandArgs cmd;
-          std::string err_msg;
-          auto st = parser.TryPop(&cmd, &err_msg);
-          if (st == protocol::ParseStatus::kIncomplete) break;
-          if (st == protocol::ParseStatus::kProtocolError) {
-            protocol::RespEncoder::AppendError(&out_buf, "ERR " + err_msg);
-            protocol_error = true;
-            break;
-          }
-          auto route = command::CommandDispatcher::Classify(cmd);
-          if (route.kind == command::RouteKind::kPsync) {
-            if (!out_buf.empty()) {
-              if (!WriteAll(fd, handle.watcher, out_buf)) {
-                protocol_error = true;
-                break;
-              }
-              out_buf.clear();
+          out_buf.clear();
+          size_t batch_len = 0;
+          bool hit_incomplete = false;
+          std::string parse_err_resp;
+
+          while (batch_len < kMaxPipelineBatch) {
+            if (batch_len == batch_cmds.size()) {
+              batch_cmds.emplace_back();
+              batch_routes.emplace_back();
+              batch_replies.emplace_back();
             }
-            if (!replication_) {
-              protocol::RespEncoder::AppendError(&out_buf, "ERR replication is not enabled");
-              continue;
-            }
-            uint64_t next_seq = 0;
-            uint64_t slave_port = 0;
-            if (!ParseUint64Strict(cmd.args[2], &next_seq) ||
-                (cmd.args.size() == 4 &&
-                 (!ParseUint64Strict(cmd.args[3], &slave_port) || slave_port > 65535))) {
-              protocol::RespEncoder::AppendError(&out_buf, "ERR invalid PSYNC arguments");
-              continue;
-            }
-            std::string handoff_err;
-            std::string peer_ip = GetPeerIp(fd);
-            // Detach fd from libco reactor before transferring socket ownership to FeedSession.
-            handle.watcher.detach();
-            if (replication_->AcceptReplicaConnection(fd, std::move(peer_ip), cmd.args[1], next_seq,
-                                                      static_cast<uint16_t>(slave_port),
-                                                      &handoff_err)) {
-              handed_off = true;
+            std::string err_msg;
+            auto st = parser.TryPop(&batch_cmds[batch_len], &err_msg);
+            if (st == protocol::ParseStatus::kIncomplete) {
+              hit_incomplete = true;
               break;
             }
-            protocol::RespEncoder::AppendError(
-                &out_buf, handoff_err.empty() ? "ERR PSYNC rejected" : handoff_err);
-            continue;
+            if (st == protocol::ParseStatus::kProtocolError) {
+              protocol::RespEncoder::AppendError(&parse_err_resp, "ERR " + err_msg);
+              protocol_error = true;
+              break;
+            }
+            batch_routes[batch_len] = command::CommandDispatcher::Classify(batch_cmds[batch_len]);
+            const bool is_psync = (batch_routes[batch_len].kind == command::RouteKind::kPsync);
+            ++batch_len;
+            if (is_psync) break;
           }
-          ExecuteCommand(cmd, route, reply_cond, &out_buf);
-          if (stopping_.load(std::memory_order_acquire)) break;
+
+          if (batch_len == 0 && parse_err_resp.empty()) break;
+
+          size_t idx = 0;
+          while (idx < batch_len) {
+            const auto kind = batch_routes[idx].kind;
+            if (kind == command::RouteKind::kPsync) {
+              if (!out_buf.empty()) {
+                if (!WriteAll(fd, handle.watcher, out_buf)) {
+                  write_failed = true;
+                  break;
+                }
+                out_buf.clear();
+              }
+              const auto& cmd = batch_cmds[idx];
+              if (!replication_) {
+                protocol::RespEncoder::AppendError(&out_buf, "ERR replication is not enabled");
+                ++idx;
+                continue;
+              }
+              uint64_t next_seq = 0;
+              uint64_t slave_port = 0;
+              if (!ParseUint64Strict(cmd.args[2], &next_seq) ||
+                  (cmd.args.size() == 4 &&
+                   (!ParseUint64Strict(cmd.args[3], &slave_port) || slave_port > 65535))) {
+                protocol::RespEncoder::AppendError(&out_buf, "ERR invalid PSYNC arguments");
+                ++idx;
+                continue;
+              }
+              std::string handoff_err;
+              std::string peer_ip = GetPeerIp(fd);
+              // Detach fd from libco reactor before transferring socket ownership to FeedSession.
+              handle.watcher.detach();
+              if (replication_->AcceptReplicaConnection(fd, std::move(peer_ip), cmd.args[1],
+                                                        next_seq, static_cast<uint16_t>(slave_port),
+                                                        &handoff_err)) {
+                handed_off = true;
+                break;
+              }
+              protocol::RespEncoder::AppendError(
+                  &out_buf, handoff_err.empty() ? "ERR PSYNC rejected" : handoff_err);
+              ++idx;
+              continue;
+            }
+            if (kind == command::RouteKind::kMultiKey || kind == command::RouteKind::kAdmin) {
+              ExecuteBarrierCommand(batch_cmds[idx], batch_routes[idx], reply_cond, &out_buf);
+              ++idx;
+              if (stopping_.load(std::memory_order_acquire)) break;
+              continue;
+            }
+
+            size_t win_end = idx + 1;
+            while (win_end < batch_len) {
+              const auto wk = batch_routes[win_end].kind;
+              if (wk != command::RouteKind::kSingleKey && wk != command::RouteKind::kLocal &&
+                  wk != command::RouteKind::kError) {
+                break;
+              }
+              ++win_end;
+            }
+            ExecuteSingleKeyWindow(batch_cmds, batch_routes, idx, win_end, reply_cond,
+                                   batch_replies, shard_buckets, task_ctxs, &out_buf);
+            idx = win_end;
+            if (stopping_.load(std::memory_order_acquire)) break;
+          }
+
+          if (handed_off || write_failed) break;
+          if (!parse_err_resp.empty() && idx == batch_len) {
+            out_buf.append(parse_err_resp);
+          }
+          if (!out_buf.empty() && !WriteAll(fd, handle.watcher, out_buf)) {
+            write_failed = true;
+            break;
+          }
+          if (protocol_error || stopping_.load(std::memory_order_acquire) || hit_incomplete) break;
         }
 
         if (handed_off) {
@@ -556,10 +713,7 @@ class IoWorker {
           return;
         }
 
-        if (!out_buf.empty() && !WriteAll(fd, handle.watcher, out_buf)) {
-          break;
-        }
-        if (protocol_error) break;
+        if (write_failed || protocol_error) break;
         continue;
       }
       if (n == 0) break;  // Peer closed connection.

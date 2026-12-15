@@ -250,6 +250,12 @@ void StorageEngine::Impl::TrimArchivedWals() const {
 }
 
 void StorageEngine::Impl::NotifyWriteCommitted() {
+  // Pair with WaitForWriteAfter's seq_cst waiter increment so writers pay zero mutex/CAS
+  // overhead when no replica FeedSession is waiting, while never missing a wakeup.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (write_waiters.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   const uint64_t latest = db ? db->GetLatestSequenceNumber() : 0;
   uint64_t cur = last_committed_seq.load(std::memory_order_relaxed);
   while (cur < latest && !last_committed_seq.compare_exchange_weak(
@@ -377,6 +383,24 @@ uint64_t StorageEngine::Impl::NextVersion() {
 
 StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t now_ms,
                                                   Metadata* out, std::string* raw_out) const {
+  if (!raw_out) {
+    rocksdb::PinnableSlice pinned;
+    rocksdb::Status s = db->Get(rocksdb::ReadOptions(), metadata_cf,
+                                rocksdb::Slice(key.data(), key.size()), &pinned);
+    if (s.IsNotFound()) return StorageStatus::NotFound();
+    if (!s.ok()) return StorageStatus::IoError(s.ToString());
+
+    Metadata meta;
+    if (!Metadata::Decode(std::string_view(pinned.data(), pinned.size()), &meta)) {
+      return StorageStatus::IoError("corrupted metadata record");
+    }
+    if (meta.IsExpired(now_ms)) {
+      return StorageStatus::NotFound();
+    }
+    if (out) *out = meta;
+    return StorageStatus::Ok();
+  }
+
   std::string raw;
   rocksdb::Status s =
       db->Get(rocksdb::ReadOptions(), metadata_cf, rocksdb::Slice(key.data(), key.size()), &raw);
@@ -391,7 +415,7 @@ StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t
     return StorageStatus::NotFound();
   }
   if (out) *out = meta;
-  if (raw_out) *raw_out = std::move(raw);
+  *raw_out = std::move(raw);
   return StorageStatus::Ok();
 }
 

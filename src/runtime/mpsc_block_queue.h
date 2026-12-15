@@ -93,10 +93,16 @@ class MpscBlockQueue {
         if (stop_flag.load(std::memory_order_acquire)) {
           return TryDequeue(out);
         }
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause" ::: "memory");
+#endif
       }
 
       std::unique_lock<std::mutex> lk(wait_mu_);
       consumer_sleeping_.store(true, std::memory_order_seq_cst);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       if (TryDequeue(out)) {
         consumer_sleeping_.store(false, std::memory_order_relaxed);
         return true;
@@ -184,7 +190,7 @@ class MpscBlockQueue {
 
   bool TryDequeueFrom(ProducerSubQueue& pq, T* out) {
     if (pq.head_slot == kBlockSize) {
-      Block* next = pq.head_block->next.load(std::memory_order_seq_cst);
+      Block* next = pq.head_block->next.load(std::memory_order_acquire);
       if (!next) return false;
       Block* drained = pq.head_block;
       pq.head_block = next;
@@ -195,7 +201,7 @@ class MpscBlockQueue {
 
     Block* blk = pq.head_block;
     const size_t slot = pq.head_slot;
-    if (blk->committed[slot].load(std::memory_order_seq_cst) == 0) {
+    if (blk->committed[slot].load(std::memory_order_acquire) == 0) {
       return false;
     }
 

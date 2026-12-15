@@ -759,4 +759,74 @@ KV_TEST(ArchivedWalSizeLimitEnforcedPromptlyOnFlush) {
   EXPECT_TRUE(gap);
 }
 
+KV_TEST(BatchedWriteWalReplayAndWaitForWriteAfterDekkerWakeup) {
+  kvstore::test::TempDir m_dir("wal_batch_m");
+  kvstore::test::TempDir s_dir("wal_batch_s");
+  FakeClock clock;
+  clock.Set(3000000ULL);
+
+  auto master = OpenDb(m_dir.Path(), &clock);
+  auto slave = OpenDb(s_dir.Path(), &clock);
+  ASSERT_TRUE(master != nullptr && slave != nullptr);
+
+  const uint64_t start_seq = master->LatestSequenceNumber() + 1;
+
+  // Execute batched SetBatch, HSetBatch (including added==0 overwrite), and SAddBatch.
+  std::vector<StorageStatus> sts;
+  master->SetBatch({{"bs1", "v1", {}}, {"bs2", "v2", {}}, {"bs1", "v1_final", {}}}, &sts);
+  for (const auto& st : sts) ASSERT_TRUE(st.ok());
+
+  std::vector<FieldValueView> hf = {{"f1", "a"}, {"f2", "b"}, {"f1", "a_overwritten"}};
+  std::vector<int64_t> added;
+  master->HSetBatch({{"bh1", &hf[0], 1}, {"bh1", &hf[1], 1}, {"bh1", &hf[2], 1}}, &added, &sts);
+  ASSERT_TRUE(added.size() == 3);
+  EXPECT_EQ(added[0], int64_t{1});
+  EXPECT_EQ(added[1], int64_t{1});
+  EXPECT_EQ(added[2], int64_t{0});
+
+  std::vector<std::string_view> sm = {"m1", "m2", "m1"};
+  master->SAddBatch({{"bset", &sm[0], 1}, {"bset", &sm[1], 1}, {"bset", &sm[2], 1}}, &added, &sts);
+  EXPECT_EQ(added[0], int64_t{1});
+  EXPECT_EQ(added[1], int64_t{1});
+  EXPECT_EQ(added[2], int64_t{0});
+
+  // Replay all batched ops onto slave and verify exact match.
+  std::unique_ptr<WalStream> stream;
+  bool gap = false;
+  ASSERT_TRUE(master->OpenWalStream(start_seq, &stream, &gap).ok());
+  ASSERT_TRUE(!gap);
+  for (;;) {
+    WalEntry entry;
+    bool has_entry = false;
+    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
+    ASSERT_TRUE(!gap);
+    if (!has_entry) break;
+    ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
+  }
+
+  std::optional<std::string> v;
+  ASSERT_TRUE(slave->Get("bs1", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("v1_final"));
+  ASSERT_TRUE(slave->Get("bs2", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("v2"));
+  ASSERT_TRUE(slave->HGet("bh1", "f1", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("a_overwritten"));
+  ASSERT_TRUE(slave->HGet("bh1", "f2", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("b"));
+  bool is_mem = false;
+  ASSERT_TRUE(slave->SIsMember("bset", "m1", &is_mem).ok() && is_mem);
+  ASSERT_TRUE(slave->SIsMember("bset", "m2", &is_mem).ok() && is_mem);
+
+  // Dekker wakeup stress: concurrent WaitForWriteAfter must never miss a write notification.
+  for (int round = 0; round < 30; ++round) {
+    const uint64_t cur = master->LatestSequenceNumber();
+    std::atomic<bool> woke{false};
+    std::thread waiter([&]() { woke.store(master->WaitForWriteAfter(cur, 2000)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(master->Set("wake_" + std::to_string(round), "ok").ok());
+    waiter.join();
+    EXPECT_TRUE(woke.load());
+  }
+}
+
 KV_TEST_MAIN()

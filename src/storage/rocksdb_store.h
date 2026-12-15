@@ -35,6 +35,49 @@ inline constexpr size_t kCompactSetLogBytes = 4 + 1 + 8;
 
 class ArchivedWalTrimmer;
 
+// Cache-line-striped read-write lock: normal read/write ops acquire only their thread's own
+// cache-line-aligned stripe (zero cross-core cacheline bouncing), while rare DB-wide swap /
+// repl_id resets acquire all stripes in fixed ascending order.
+class StripedSharedMutex {
+ public:
+  static constexpr size_t kNumStripes = 64;
+
+  std::shared_lock<std::shared_mutex> LockShared() const {
+    return std::shared_lock<std::shared_mutex>(stripes_[ThreadSlot()].mu);
+  }
+
+  class UniqueGuard {
+   public:
+    explicit UniqueGuard(StripedSharedMutex& owner) {
+      locks_.reserve(kNumStripes);
+      for (auto& stripe : owner.stripes_) {
+        locks_.emplace_back(stripe.mu);
+      }
+    }
+    UniqueGuard(const UniqueGuard&) = delete;
+    UniqueGuard& operator=(const UniqueGuard&) = delete;
+
+   private:
+    std::vector<std::unique_lock<std::shared_mutex>> locks_;
+  };
+
+  UniqueGuard LockUnique() { return UniqueGuard(*this); }
+
+ private:
+  struct alignas(64) Stripe {
+    mutable std::shared_mutex mu;
+  };
+
+  static size_t ThreadSlot() noexcept {
+    static std::atomic<size_t> next_slot{0};
+    thread_local const size_t slot =
+        next_slot.fetch_add(1, std::memory_order_relaxed) % kNumStripes;
+    return slot;
+  }
+
+  Stripe stripes_[kNumStripes];
+};
+
 struct WriteContext {
   bool is_replica_apply{false};
   uint64_t override_now_ms{0};
@@ -47,7 +90,7 @@ struct WriteContext {
 // Never included by public headers or modules outside src/storage/.
 struct StorageEngine::Impl {
   StorageOptions options;
-  mutable std::shared_mutex db_mu;
+  mutable StripedSharedMutex db_mu;
   std::unique_ptr<rocksdb::DB> db;
   rocksdb::ColumnFamilyHandle* default_cf{nullptr};
   rocksdb::ColumnFamilyHandle* metadata_cf{nullptr};
@@ -60,7 +103,8 @@ struct StorageEngine::Impl {
   std::function<uint64_t()> clock_ms;
 
   // Monotonic sequence tracker + CV for lock-order-safe WAL waiter wakeup (never acquires db_mu
-  // under write_mu).
+  // under write_mu). write_waiters avoids touching write_mu/CV when no replica is waiting.
+  alignas(64) mutable std::atomic<uint32_t> write_waiters{0};
   mutable std::mutex write_mu;
   mutable std::condition_variable write_cv;
   std::atomic<uint64_t> last_committed_seq{0};

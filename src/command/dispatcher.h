@@ -28,11 +28,52 @@ enum class MultiKeyOp : uint8_t {
   kExists = 3,
 };
 
+enum class CommandOp : uint8_t {
+  kUnknown = 0,
+  kPing,
+  kInfo,
+  kRole,
+  kReplicaOf,
+  kPsync,
+  kDel,
+  kExists,
+  kMGet,
+  kType,
+  kExpire,
+  kTtl,
+  kGet,
+  kSet,
+  kIncrBy,
+  kHSet,
+  kHGet,
+  kHDel,
+  kHGetAll,
+  kLPush,
+  kRPush,
+  kLPop,
+  kLRange,
+  kSAdd,
+  kSRem,
+  kSIsMember,
+  kSMembers,
+  kZAdd,
+  kZRem,
+  kZScore,
+  kZRange,
+};
+
 struct CommandRoute {
   RouteKind kind{RouteKind::kError};
   MultiKeyOp multi_op{MultiKeyOp::kNone};
+  CommandOp op{CommandOp::kUnknown};
   bool is_write{false};
   std::string error_resp;
+};
+
+struct ShardBatchItem {
+  const protocol::CommandArgs* cmd{nullptr};
+  CommandOp op{CommandOp::kUnknown};
+  std::string* out_resp{nullptr};
 };
 
 struct MultiKeyShardInput {
@@ -56,6 +97,12 @@ class CommandDispatcher {
 
   static void ExecuteSingleKey(storage::StorageEngine& storage, const protocol::CommandArgs& cmd,
                                std::string* out_resp);
+
+  static void ExecuteSingleKey(storage::StorageEngine& storage, const protocol::CommandArgs& cmd,
+                               CommandOp op, std::string* out_resp);
+
+  static void ExecuteSingleKeyShardBatch(storage::StorageEngine& storage,
+                                         const std::vector<ShardBatchItem>& items);
 
   static void ExecuteMultiKeyShard(storage::StorageEngine& storage, MultiKeyOp op,
                                    const MultiKeyShardInput& input, MultiKeyShardOutput* out);

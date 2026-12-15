@@ -176,4 +176,83 @@ KV_TEST(EndToEndAllCommandsPipelineConcurrencyAndRestartPersistence) {
   }
 }
 
+KV_TEST(DeepPipelineCrossShardParallelismAndSameKeyOrdering) {
+  kvstore::test::TempDir dir("kv_pipe_e2e");
+  StorageOptions sopts;
+  sopts.db_path = dir.Path();
+  std::unique_ptr<StorageEngine> storage;
+  ASSERT_TRUE(StorageEngine::Open(sopts, &storage).ok());
+
+  ShardExecutor executor(4, 3);
+  executor.Start();
+
+  ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.io_threads = 2;
+  KvStoreServer server(cfg, *storage, executor);
+  ASSERT_TRUE(server.Start());
+
+  TcpRespClient cli;
+  ASSERT_TRUE(cli.Connect(server.BoundPort()));
+
+  // Build a single 100+ command pipeline mixing:
+  // - 64 cross-shard SETs + 64 cross-shard GETs
+  // - same-key read-your-own-writes (SET -> GET -> SET -> GET)
+  // - batched HSET (including overwrite) + HGET + SADD + SISMEMBER + inline PING + barrier MGET
+  std::string wire;
+  std::vector<std::string> expected;
+  for (int i = 0; i < 64; ++i) {
+    wire += TcpRespClient::EncodeCmd({"SET", "pk_" + std::to_string(i), "pv_" + std::to_string(i)});
+    expected.push_back("+OK\r\n");
+  }
+  for (int i = 0; i < 64; ++i) {
+    wire += TcpRespClient::EncodeCmd({"GET", "pk_" + std::to_string(i)});
+    std::string val = "pv_" + std::to_string(i);
+    expected.push_back("$" + std::to_string(val.size()) + "\r\n" + val + "\r\n");
+  }
+  // Same-key strict ordering inside one pipeline window:
+  wire += TcpRespClient::EncodeCmd({"SET", "same_k", "first"});
+  expected.push_back("+OK\r\n");
+  wire += TcpRespClient::EncodeCmd({"GET", "same_k"});
+  expected.push_back("$5\r\nfirst\r\n");
+  wire += TcpRespClient::EncodeCmd({"SET", "same_k", "second"});
+  expected.push_back("+OK\r\n");
+  wire += TcpRespClient::EncodeCmd({"GET", "same_k"});
+  expected.push_back("$6\r\nsecond\r\n");
+
+  // Batched HSET / HGET / SADD / SISMEMBER / PING / MGET barrier:
+  wire += TcpRespClient::EncodeCmd({"HSET", "ph", "f1", "a"});
+  expected.push_back(":1\r\n");
+  wire += TcpRespClient::EncodeCmd({"HSET", "ph", "f1", "b"});
+  expected.push_back(":0\r\n");
+  wire += TcpRespClient::EncodeCmd({"HSET", "ph", "f2", "c"});
+  expected.push_back(":1\r\n");
+  wire += TcpRespClient::EncodeCmd({"PING"});
+  expected.push_back("+PONG\r\n");
+  wire += TcpRespClient::EncodeCmd({"HGET", "ph", "f1"});
+  expected.push_back("$1\r\nb\r\n");
+  wire += TcpRespClient::EncodeCmd({"HGET", "ph", "f2"});
+  expected.push_back("$1\r\nc\r\n");
+  wire += TcpRespClient::EncodeCmd({"SADD", "ps", "m1"});
+  expected.push_back(":1\r\n");
+  wire += TcpRespClient::EncodeCmd({"SADD", "ps", "m1"});
+  expected.push_back(":0\r\n");
+  wire += TcpRespClient::EncodeCmd({"SISMEMBER", "ps", "m1"});
+  expected.push_back(":1\r\n");
+  wire += TcpRespClient::EncodeCmd({"MGET", "pk_0", "same_k", "ph"});
+  expected.push_back("*3\r\n$4\r\npv_0\r\n$6\r\nsecond\r\n$-1\r\n");
+
+  ASSERT_TRUE(cli.SendRaw(wire));
+  for (size_t i = 0; i < expected.size(); ++i) {
+    std::string reply;
+    ASSERT_TRUE(cli.ReadReply(&reply));
+    EXPECT_EQ(reply, expected[i]);
+  }
+
+  cli.Close();
+  server.Stop();
+  executor.Stop();
+}
+
 KV_TEST_MAIN()

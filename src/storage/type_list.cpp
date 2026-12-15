@@ -121,18 +121,18 @@ StorageStatus StorageEngine::Impl::LPopInternal(std::string_view key,
 
 StorageStatus StorageEngine::LPush(std::string_view key, const std::vector<std::string>& elements,
                                    int64_t* new_len) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->LPushInternal(key, elements, new_len, nullptr);
 }
 
 StorageStatus StorageEngine::RPush(std::string_view key, const std::vector<std::string>& elements,
                                    int64_t* new_len) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->RPushInternal(key, elements, new_len, nullptr);
 }
 
 StorageStatus StorageEngine::LPop(std::string_view key, std::optional<std::string>* value) {
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   return impl_->LPopInternal(key, value, nullptr);
 }
 
@@ -141,7 +141,7 @@ StorageStatus StorageEngine::LRange(std::string_view key, int64_t start, int64_t
   if (!out) return StorageStatus::InvalidArgument("out is null");
   out->clear();
 
-  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  auto lk = impl_->db_mu.LockShared();
   Metadata meta;
   StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kList, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
