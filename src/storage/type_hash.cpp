@@ -165,19 +165,24 @@ StorageStatus StorageEngine::HGetAll(std::string_view key, std::vector<FieldValu
   StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kHash, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
+  if (meta.size == 0) return StorageStatus::Ok();
 
+  out->reserve(static_cast<size_t>(meta.size));
   const std::string prefix = EncodeSubKeyPrefix(key, meta.version);
-  std::unique_ptr<rocksdb::Iterator> it(
-      impl_->db->NewIterator(rocksdb::ReadOptions(), impl_->default_cf));
+  std::string upper_bound;
+  rocksdb::Slice upper_slice;
+  rocksdb::ReadOptions read_opts;
+  if (ComputePrefixUpperBound(prefix, &upper_bound)) {
+    upper_slice = rocksdb::Slice(upper_bound);
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+  std::unique_ptr<rocksdb::Iterator> it(impl_->db->NewIterator(read_opts, impl_->default_cf));
   for (it->Seek(prefix); it->Valid(); it->Next()) {
     rocksdb::Slice k = it->key();
     if (!k.starts_with(prefix)) break;
-    std::string_view field;
-    if (!DecodeSubKey(std::string_view(k.data(), k.size()), nullptr, nullptr, &field)) {
-      return StorageStatus::IoError("corrupted hash subkey");
-    }
     rocksdb::Slice v = it->value();
-    out->push_back({std::string(field), std::string(v.data(), v.size())});
+    out->push_back({std::string(k.data() + prefix.size(), k.size() - prefix.size()),
+                    std::string(v.data(), v.size())});
   }
   if (!it->status().ok()) {
     return StorageStatus::IoError(it->status().ToString());

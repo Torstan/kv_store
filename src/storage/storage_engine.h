@@ -22,6 +22,8 @@ struct StorageOptions {
   // RocksDB WAL archive retention settings for incremental replication.
   uint64_t wal_ttl_seconds{3600};
   uint64_t wal_size_limit_mb{512};
+  // Shared RocksDB LRU block cache size in MiB (0 uses RocksDB's small default cache).
+  uint64_t block_cache_mb{256};
 };
 
 struct SetOptions {

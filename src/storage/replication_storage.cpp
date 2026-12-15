@@ -79,11 +79,36 @@ bool ComputeFileCrc32(const std::filesystem::path& path, uint64_t* size_out, uin
 // LogData cleanly delimits one logical WalOp and its exact sequence range.
 class WalOpExtractorHandler final : public rocksdb::WriteBatch::Handler {
  public:
-  explicit WalOpExtractorHandler(uint64_t base_seq) : cur_seq_(base_seq), op_start_seq_(base_seq) {}
+  WalOpExtractorHandler(uint64_t base_seq, uint32_t metadata_cf_id)
+      : cur_seq_(base_seq), op_start_seq_(base_seq), metadata_cf_id_(metadata_cf_id) {}
 
   void LogData(const rocksdb::Slice& blob) override {
+    const std::string_view blob_sv(blob.data(), blob.size());
+    uint64_t compact_ts_ms = 0;
+    if (DecodeCompactSetLogData(blob_sv, &compact_ts_ms)) {
+      if (has_meta_put_ && cur_seq_ == op_start_seq_ + 1 && last_meta_put_seq_ == op_start_seq_) {
+        uint64_t expire_at_ms = 0;
+        std::string_view payload;
+        if (DecodeStringValue(std::string_view(last_meta_val_.data(), last_meta_val_.size()),
+                              &expire_at_ms, &payload)) {
+          WalEntry entry;
+          entry.seq_start = op_start_seq_;
+          entry.seq_end = op_start_seq_;
+          entry.op.type = WalOpType::kSet;
+          entry.op.write_ts_ms = compact_ts_ms;
+          entry.op.key.assign(last_meta_key_.data(), last_meta_key_.size());
+          entry.op.value.assign(payload.data(), payload.size());
+          entry.op.expire_at_ms = expire_at_ms;
+          entries_.push_back(std::move(entry));
+          op_start_seq_ = cur_seq_;
+          has_meta_put_ = false;
+        }
+      }
+      return;
+    }
+
     WalOp decoded;
-    if (!DecodeWalOp(std::string_view(blob.data(), blob.size()), &decoded)) {
+    if (!DecodeWalOp(blob_sv, &decoded)) {
       return;
     }
     WalEntry entry;
@@ -92,10 +117,17 @@ class WalOpExtractorHandler final : public rocksdb::WriteBatch::Handler {
     entry.op = std::move(decoded);
     entries_.push_back(std::move(entry));
     op_start_seq_ = cur_seq_;
+    has_meta_put_ = false;
   }
 
-  rocksdb::Status PutCF(uint32_t /*cf_id*/, const rocksdb::Slice& /*key*/,
-                        const rocksdb::Slice& /*value*/) override {
+  rocksdb::Status PutCF(uint32_t cf_id, const rocksdb::Slice& key,
+                        const rocksdb::Slice& value) override {
+    if (cf_id == metadata_cf_id_) {
+      has_meta_put_ = true;
+      last_meta_put_seq_ = cur_seq_;
+      last_meta_key_ = key;
+      last_meta_val_ = value;
+    }
     ++cur_seq_;
     return rocksdb::Status::OK();
   }
@@ -138,6 +170,11 @@ class WalOpExtractorHandler final : public rocksdb::WriteBatch::Handler {
  private:
   uint64_t cur_seq_{0};
   uint64_t op_start_seq_{0};
+  uint32_t metadata_cf_id_{0};
+  bool has_meta_put_{false};
+  uint64_t last_meta_put_seq_{0};
+  rocksdb::Slice last_meta_key_;
+  rocksdb::Slice last_meta_val_;
   std::vector<WalEntry> entries_;
 };
 
@@ -215,7 +252,7 @@ struct WalStream::Impl {
 
     const uint64_t count = br.writeBatchPtr->Count();
     const uint64_t batch_end_seq = (count > 0) ? (br.sequence + count - 1) : br.sequence;
-    WalOpExtractorHandler handler(br.sequence);
+    WalOpExtractorHandler handler(br.sequence, store->metadata_cf_id);
     rocksdb::Status is = br.writeBatchPtr->Iterate(&handler);
     if (!is.ok()) {
       return StorageStatus::IoError("failed to iterate WAL WriteBatch: " + is.ToString());
@@ -645,6 +682,7 @@ StorageStatus StorageEngine::FlushAll() {
   };
   rocksdb::Status s = impl_->db->Flush(fopts, cfs);
   if (!s.ok()) return StorageStatus::IoError(s.ToString());
+  impl_->TrimArchivedWals();
   return StorageStatus::Ok();
 }
 

@@ -180,6 +180,20 @@ std::string EncodeSubKeyPrefix(std::string_view user_key, uint64_t version) {
   return out;
 }
 
+bool ComputePrefixUpperBound(std::string_view prefix, std::string* out) {
+  if (!out || prefix.empty()) return false;
+  out->assign(prefix.data(), prefix.size());
+  while (!out->empty()) {
+    const unsigned char last = static_cast<unsigned char>(out->back());
+    if (last < 0xFFU) {
+      out->back() = static_cast<char>(last + 1U);
+      return true;
+    }
+    out->pop_back();
+  }
+  return false;
+}
+
 std::string EncodeSubKey(std::string_view user_key, uint64_t version, std::string_view subkey) {
   std::string out;
   out.reserve(4 + user_key.size() + 8 + subkey.size());

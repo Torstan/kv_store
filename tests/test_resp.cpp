@@ -158,4 +158,23 @@ KV_TEST(IterativeSkipManyEmptyFramesAndBoundedArrayReserve) {
   EXPECT_EQ(parser2.TryPop(&cmd), ParseStatus::kIncomplete);
 }
 
+KV_TEST(AppendBulkStringUsesGeometricGrowthNotQuadratic) {
+  std::string out;
+  RespEncoder::AppendArrayHeader(&out, 20000);
+  size_t last_cap = out.capacity();
+  size_t reallocs = 0;
+  for (int i = 0; i < 20000; ++i) {
+    RespEncoder::AppendBulkString(&out, "0123456789abcdef");
+    if (out.capacity() != last_cap) {
+      last_cap = out.capacity();
+      ++reallocs;
+    }
+  }
+  // 20,000 * ("$16\r\n" + 16 + "\r\n") = 20,000 * 23 = 460,000 bytes + "*20000\r\n" (8 bytes).
+  EXPECT_EQ(out.size(), size_t{460008});
+  // Geometric growth from 0 to ~460 KiB needs <= ~20 reallocations; exact-size reserve triggers
+  // thousands of O(N^2) reallocations.
+  EXPECT_LT(reallocs, size_t{64});
+}
+
 KV_TEST_MAIN()

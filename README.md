@@ -55,7 +55,8 @@ See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](arch
   --io-threads 2 \
   --rocksdb-threads 4 \
   --wal-ttl-seconds 3600 \
-  --wal-size-limit-mb 512
+  --wal-size-limit-mb 512 \
+  --block-cache-mb 256
 ```
 
 ### Replica (Async Master-Slave)

@@ -34,14 +34,7 @@ StorageStatus StorageEngine::Impl::SetWithExpireAtInternal(std::string_view key,
 
   rocksdb::WriteBatch batch;
   batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded);
-
-  WalOp op;
-  op.type = WalOpType::kSet;
-  op.write_ts_ms = NowMs(ctx);
-  op.key.assign(key.data(), key.size());
-  op.value.assign(value.data(), value.size());
-  op.expire_at_ms = expire_at_ms;
-  return WriteBatchWithOp(&batch, op, ctx);
+  return WriteBatchWithCompactSet(&batch, NowMs(ctx), ctx);
 }
 
 StorageStatus StorageEngine::Impl::IncrByInternal(std::string_view key, int64_t delta,

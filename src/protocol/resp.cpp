@@ -205,12 +205,18 @@ void AppendInteger(std::string* out, int64_t value) {
 }
 
 void AppendBulkString(std::string* out, std::string_view value) {
-  char len_buf[32];
-  auto res = std::to_chars(len_buf, len_buf + sizeof(len_buf), value.size());
-  out->reserve(out->size() + 1 + static_cast<size_t>(res.ptr - len_buf) + 2 + value.size() + 2);
-  out->push_back('$');
-  out->append(len_buf, static_cast<size_t>(res.ptr - len_buf));
-  out->append("\r\n", 2);
+  char hdr[36];
+  hdr[0] = '$';
+  auto res = std::to_chars(hdr + 1, hdr + sizeof(hdr) - 2, value.size());
+  *res.ptr++ = '\r';
+  *res.ptr++ = '\n';
+  const size_t hdr_len = static_cast<size_t>(res.ptr - hdr);
+  const size_t needed = out->size() + hdr_len + value.size() + 2;
+  if (needed > out->capacity()) {
+    const size_t grown = out->capacity() * 2;
+    out->reserve(needed > grown ? needed : grown);
+  }
+  out->append(hdr, hdr_len);
   out->append(value.data(), value.size());
   out->append("\r\n", 2);
 }

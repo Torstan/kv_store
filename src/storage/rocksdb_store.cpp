@@ -1,11 +1,21 @@
 #include "storage/rocksdb_store.h"
 
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <vector>
 
+#include "rocksdb/cache.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/options.h"
+#include "rocksdb/table.h"
 #include "rocksdb/write_batch.h"
 
 namespace kvstore::storage {
@@ -44,7 +54,118 @@ void CleanupTransientDirs(const std::string& db_path) {
   }
 }
 
+bool ParseWalLogNumber(std::string_view fname, uint64_t* num_out) {
+  if (!num_out || fname.size() <= 4) return false;
+  if (fname.substr(fname.size() - 4) != ".log") return false;
+  std::string_view stem = fname.substr(0, fname.size() - 4);
+  uint64_t num = 0;
+  auto res = std::from_chars(stem.data(), stem.data() + stem.size(), num);
+  if (res.ec != std::errc{} || res.ptr != stem.data() + stem.size()) return false;
+  *num_out = num;
+  return true;
+}
+
 }  // namespace
+
+// Enforces archived WAL size and TTL budgets immediately after every flush, avoiding
+// RocksDB's internal 600-second PurgeObsoleteWALFiles() throttle under write bursts.
+class ArchivedWalTrimmer final : public rocksdb::EventListener {
+ public:
+  ArchivedWalTrimmer(std::string archive_dir, uint64_t wal_ttl_seconds,
+                     uint64_t wal_size_limit_bytes)
+      : archive_dir_(std::move(archive_dir)),
+        wal_ttl_seconds_(wal_ttl_seconds),
+        wal_size_limit_bytes_(wal_size_limit_bytes) {}
+
+  void OnFlushCompleted(rocksdb::DB* /*db*/, const rocksdb::FlushJobInfo& /*info*/) override {
+    Trim();
+  }
+
+  void Trim() {
+    if (wal_ttl_seconds_ == 0 && wal_size_limit_bytes_ == 0) return;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    std::error_code ec;
+    if (!std::filesystem::exists(archive_dir_, ec) ||
+        !std::filesystem::is_directory(archive_dir_, ec)) {
+      return;
+    }
+
+    struct ArchivedLog {
+      uint64_t number{0};
+      uint64_t size_bytes{0};
+      int64_t mtime_sec{0};
+      std::filesystem::path path;
+    };
+
+    std::vector<ArchivedLog> logs;
+    for (const auto& entry : std::filesystem::directory_iterator(archive_dir_, ec)) {
+      if (ec) break;
+      const std::string fname = entry.path().filename().string();
+      uint64_t wal_num = 0;
+      if (!ParseWalLogNumber(fname, &wal_num)) continue;
+      struct stat st{};
+      if (::stat(entry.path().c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+      logs.push_back(ArchivedLog{wal_num, static_cast<uint64_t>(st.st_size),
+                                 static_cast<int64_t>(st.st_mtime), entry.path()});
+    }
+    if (logs.empty()) return;
+
+    std::sort(logs.begin(), logs.end(),
+              [](const ArchivedLog& a, const ArchivedLog& b) { return a.number < b.number; });
+
+    const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+    std::vector<ArchivedLog> surviving;
+    surviving.reserve(logs.size());
+    uint64_t total_bytes = 0;
+
+    for (auto& log : logs) {
+      if (wal_ttl_seconds_ > 0 && now_sec > log.mtime_sec &&
+          static_cast<uint64_t>(now_sec - log.mtime_sec) > wal_ttl_seconds_) {
+        std::filesystem::remove(log.path, ec);
+        ec.clear();
+        continue;
+      }
+      total_bytes += log.size_bytes;
+      surviving.push_back(std::move(log));
+    }
+
+    if (wal_size_limit_bytes_ == 0 || total_bytes <= wal_size_limit_bytes_) return;
+
+    for (const auto& log : surviving) {
+      if (total_bytes <= wal_size_limit_bytes_) break;
+      std::filesystem::remove(log.path, ec);
+      ec.clear();
+      total_bytes = (total_bytes > log.size_bytes) ? (total_bytes - log.size_bytes) : 0;
+    }
+  }
+
+ private:
+  std::string archive_dir_;
+  uint64_t wal_ttl_seconds_{0};
+  uint64_t wal_size_limit_bytes_{0};
+  std::mutex mu_;
+};
+
+void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]) {
+  std::memcpy(out, kCompactSetLogMagic.data(), kCompactSetLogMagic.size());
+  out[4] = static_cast<char>(kCompactSetLogVersion);
+  out[5] = static_cast<char>((write_ts_ms >> 56U) & 0xFFU);
+  out[6] = static_cast<char>((write_ts_ms >> 48U) & 0xFFU);
+  out[7] = static_cast<char>((write_ts_ms >> 40U) & 0xFFU);
+  out[8] = static_cast<char>((write_ts_ms >> 32U) & 0xFFU);
+  out[9] = static_cast<char>((write_ts_ms >> 24U) & 0xFFU);
+  out[10] = static_cast<char>((write_ts_ms >> 16U) & 0xFFU);
+  out[11] = static_cast<char>((write_ts_ms >> 8U) & 0xFFU);
+  out[12] = static_cast<char>(write_ts_ms & 0xFFU);
+}
+
+bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms) {
+  if (!write_ts_ms || blob.size() != kCompactSetLogBytes) return false;
+  if (blob.substr(0, kCompactSetLogMagic.size()) != kCompactSetLogMagic) return false;
+  if (static_cast<uint8_t>(blob[4]) != kCompactSetLogVersion) return false;
+  return DecodeFixed64BE(blob.substr(5, 8), write_ts_ms);
+}
 
 std::string NormalizeDbPath(std::string path) {
   while (path.size() > 1 && path.back() == '/') {
@@ -118,6 +239,14 @@ void StorageEngine::Impl::CloseDbUnlocked() {
     }
     db.reset();
   }
+  metadata_cf_id = 0;
+  wal_trimmer.reset();
+}
+
+void StorageEngine::Impl::TrimArchivedWals() const {
+  if (wal_trimmer) {
+    wal_trimmer->Trim();
+  }
 }
 
 void StorageEngine::Impl::NotifyWriteCommitted() {
@@ -139,8 +268,39 @@ StorageStatus StorageEngine::Impl::OpenDbUnlocked() {
   db_opts.atomic_flush = true;
   db_opts.WAL_ttl_seconds = options.wal_ttl_seconds;
   db_opts.WAL_size_limit_MB = options.wal_size_limit_mb;
+  db_opts.max_background_jobs = 4;
+
+  constexpr uint64_t kDefaultMaxTotalWalMb = 128;
+  const uint64_t live_wal_cap_mb =
+      (options.wal_size_limit_mb > 0 && options.wal_size_limit_mb < kDefaultMaxTotalWalMb)
+          ? options.wal_size_limit_mb
+          : kDefaultMaxTotalWalMb;
+  db_opts.max_total_wal_size = live_wal_cap_mb * 1024ULL * 1024ULL;
+
+  std::shared_ptr<ArchivedWalTrimmer> trimmer;
+  if (options.wal_size_limit_mb > 0 || options.wal_ttl_seconds > 0) {
+    const uint64_t limit_bytes = (options.wal_size_limit_mb > (UINT64_MAX / (1024ULL * 1024ULL)))
+                                     ? UINT64_MAX
+                                     : (options.wal_size_limit_mb * 1024ULL * 1024ULL);
+    trimmer = std::make_shared<ArchivedWalTrimmer>(options.db_path + "/archive",
+                                                   options.wal_ttl_seconds, limit_bytes);
+    db_opts.listeners.push_back(trimmer);
+  }
+
+  rocksdb::BlockBasedTableOptions table_opts;
+  table_opts.block_size = 16 * 1024;
+  table_opts.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10, false));
+  table_opts.cache_index_and_filter_blocks = true;
+  table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
+  if (options.block_cache_mb > 0) {
+    const uint64_t cache_bytes = (options.block_cache_mb > (UINT64_MAX / (1024ULL * 1024ULL)))
+                                     ? UINT64_MAX
+                                     : (options.block_cache_mb * 1024ULL * 1024ULL);
+    table_opts.block_cache = rocksdb::NewLRUCache(static_cast<size_t>(cache_bytes));
+  }
 
   rocksdb::ColumnFamilyOptions cf_opts;
+  cf_opts.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_opts));
   std::vector<rocksdb::ColumnFamilyDescriptor> cf_descs = {
       {rocksdb::kDefaultColumnFamilyName, cf_opts},
       {kMetadataColumnFamily, cf_opts},
@@ -160,6 +320,8 @@ StorageStatus StorageEngine::Impl::OpenDbUnlocked() {
   metadata_cf = handles[1];
   zset_score_cf = handles[2];
   repl_cf = handles[3];
+  metadata_cf_id = metadata_cf->GetID();
+  wal_trimmer = std::move(trimmer);
 
   // Load or initialize self_repl_id.
   std::string stored_id;
@@ -261,8 +423,8 @@ StorageStatus StorageEngine::Impl::ReadCompoundForWriteAt(std::string_view key,
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::Impl::WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOp& op,
-                                                    WriteContext* ctx) {
+StorageStatus StorageEngine::Impl::CommitWriteBatch(rocksdb::WriteBatch* batch,
+                                                    std::string_view log_data, WriteContext* ctx) {
   if (ctx && ctx->is_replica_apply) {
     ReplicaPersistState st{std::string(ctx->replica_master_repl_id), ctx->replica_seq_end};
     std::string encoded_state = EncodeReplicaPersistState(st);
@@ -275,10 +437,8 @@ StorageStatus StorageEngine::Impl::WriteBatchWithOp(rocksdb::WriteBatch* batch, 
     EncodeFixed64BE(version_gen.Current(), &min_ver_buf);
     batch->Put(repl_cf, rocksdb::Slice(kReplMinVersionKey.data(), kReplMinVersionKey.size()),
                min_ver_buf);
-  } else {
-    std::string encoded_op;
-    EncodeWalOp(op, &encoded_op);
-    batch->PutLogData(encoded_op);
+  } else if (!log_data.empty()) {
+    batch->PutLogData(rocksdb::Slice(log_data.data(), log_data.size()));
   }
 
   rocksdb::Status s = db->Write(rocksdb::WriteOptions(), batch);
@@ -287,6 +447,27 @@ StorageStatus StorageEngine::Impl::WriteBatchWithOp(rocksdb::WriteBatch* batch, 
   if (ctx) ctx->batch_committed = true;
   NotifyWriteCommitted();
   return StorageStatus::Ok();
+}
+
+StorageStatus StorageEngine::Impl::WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOp& op,
+                                                    WriteContext* ctx) {
+  if (ctx && ctx->is_replica_apply) {
+    return CommitWriteBatch(batch, {}, ctx);
+  }
+  std::string encoded_op;
+  EncodeWalOp(op, &encoded_op);
+  return CommitWriteBatch(batch, encoded_op, ctx);
+}
+
+StorageStatus StorageEngine::Impl::WriteBatchWithCompactSet(rocksdb::WriteBatch* batch,
+                                                            uint64_t write_ts_ms,
+                                                            WriteContext* ctx) {
+  if (ctx && ctx->is_replica_apply) {
+    return CommitWriteBatch(batch, {}, ctx);
+  }
+  char marker[kCompactSetLogBytes];
+  EncodeCompactSetLogData(write_ts_ms, marker);
+  return CommitWriteBatch(batch, std::string_view(marker, sizeof(marker)), ctx);
 }
 
 StorageStatus StorageEngine::Impl::PersistReplicaStateOnlyUnlocked(std::string_view master_repl_id,

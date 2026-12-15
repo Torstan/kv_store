@@ -168,6 +168,15 @@ KV_TEST(SubKeyPrefixIsolationAndZSetScoreKey) {
   std::string k_v2 = EncodeSubKey("mykey", 2, "f1");
   EXPECT_FALSE(k_v2.rfind(p_v1, 0) == 0);
 
+  // Prefix upper bound handles normal prefixes, trailing 0xFF bytes, and all-0xFF overflow.
+  std::string upper;
+  ASSERT_TRUE(ComputePrefixUpperBound("abc", &upper));
+  EXPECT_EQ(upper, std::string("abd"));
+  ASSERT_TRUE(ComputePrefixUpperBound(std::string("a\xff\xff", 3), &upper));
+  EXPECT_EQ(upper, std::string("b"));
+  EXPECT_FALSE(ComputePrefixUpperBound(std::string("\xff\xff", 2), &upper));
+  EXPECT_FALSE(ComputePrefixUpperBound("", &upper));
+
   // ZSet score key orders by (score asc, member lex asc).
   std::string z1, z2, z3;
   ASSERT_TRUE(EncodeZSetScoreKey("zs", 10, -2.5, "z", &z1));

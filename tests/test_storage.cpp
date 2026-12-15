@@ -397,4 +397,60 @@ KV_TEST(GenericDelVersionIsolationExpireTtlWrongTypeAndReopenPersistence) {
   }
 }
 
+KV_TEST(CompoundPrefixScanBoundariesAndLargeHashGetAll) {
+  kvstore::test::TempDir dir("kv_scan_bounds");
+  auto db = OpenTestDb(dir.Path());
+  ASSERT_TRUE(db != nullptr);
+
+  // Neighboring keys (including binary 0xFF bytes) must not leak across iterate_upper_bound.
+  const std::string k_ff("\xff\xff", 2);
+  const std::string k_ff_next("\xff\xff\x01", 3);
+  int64_t added = 0;
+
+  std::vector<FieldValue> large_fields;
+  large_fields.reserve(2000);
+  for (int i = 0; i < 2000; ++i) {
+    large_fields.push_back({"f_" + std::to_string(i), "v_" + std::to_string(i)});
+  }
+  ASSERT_TRUE(db->HSet("h_a", large_fields, &added).ok());
+  EXPECT_EQ(added, int64_t{2000});
+  ASSERT_TRUE(db->HSet("h_b", {{"other_f", "other_v"}}, &added).ok());
+  ASSERT_TRUE(db->HSet(k_ff, {{"ff_f", "ff_v"}}, &added).ok());
+  ASSERT_TRUE(db->HSet(k_ff_next, {{"ff2_f", "ff2_v"}}, &added).ok());
+
+  std::vector<FieldValue> h_out;
+  ASSERT_TRUE(db->HGetAll("h_a", &h_out).ok());
+  EXPECT_EQ(h_out.size(), size_t{2000});
+  ASSERT_TRUE(db->HGetAll(k_ff, &h_out).ok());
+  ASSERT_TRUE(h_out.size() == 1);
+  EXPECT_EQ(h_out[0].field, std::string("ff_f"));
+  EXPECT_EQ(h_out[0].value, std::string("ff_v"));
+
+  // Set, List, ZSet with adjacent keys verify upper-bound isolation as well.
+  const std::string k_ff_set("\xff\xff_s", 4);
+  ASSERT_TRUE(db->SAdd(k_ff_set, {"m1", "m2"}, &added).ok());
+  ASSERT_TRUE(db->SAdd("s_a", {"sa1"}, &added).ok());
+  ASSERT_TRUE(db->SAdd("s_b", {"sb1"}, &added).ok());
+  std::vector<std::string> sm_out;
+  ASSERT_TRUE(db->SMembers("s_a", &sm_out).ok());
+  EXPECT_EQ(sm_out, (std::vector<std::string>{"sa1"}));
+  ASSERT_TRUE(db->SMembers(k_ff_set, &sm_out).ok());
+  EXPECT_EQ(sm_out.size(), size_t{2});
+
+  int64_t len = 0;
+  ASSERT_TRUE(db->RPush("l_a", {"la1", "la2"}, &len).ok());
+  ASSERT_TRUE(db->RPush("l_b", {"lb1"}, &len).ok());
+  std::vector<std::string> lr_out;
+  ASSERT_TRUE(db->LRange("l_a", 0, -1, &lr_out).ok());
+  EXPECT_EQ(lr_out, (std::vector<std::string>{"la1", "la2"}));
+
+  ASSERT_TRUE(db->ZAdd("z_a", {{1.0, "za1"}, {2.0, "za2"}}, &added).ok());
+  ASSERT_TRUE(db->ZAdd("z_b", {{0.5, "zb1"}}, &added).ok());
+  std::vector<ScoreMember> zr_out;
+  ASSERT_TRUE(db->ZRange("z_a", 0, -1, &zr_out).ok());
+  ASSERT_TRUE(zr_out.size() == 2);
+  EXPECT_EQ(zr_out[0].member, std::string("za1"));
+  EXPECT_EQ(zr_out[1].member, std::string("za2"));
+}
+
 KV_TEST_MAIN()

@@ -416,6 +416,11 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       AppendStorageError(out_resp, s);
       return;
     }
+    size_t reserve_bytes = 24;
+    for (const auto& fv : entries) {
+      reserve_bytes += 20 + fv.field.size() + fv.value.size();
+    }
+    out_resp->reserve(out_resp->size() + reserve_bytes);
     AppendArrayHeader(out_resp, entries.size() * 2);
     for (const auto& fv : entries) {
       AppendBulkString(out_resp, fv.field);
@@ -464,6 +469,11 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       AppendStorageError(out_resp, s);
       return;
     }
+    size_t reserve_bytes = 24;
+    for (const auto& e : elems) {
+      reserve_bytes += 10 + e.size();
+    }
+    out_resp->reserve(out_resp->size() + reserve_bytes);
     AppendArrayHeader(out_resp, elems.size());
     for (const auto& e : elems) {
       AppendBulkString(out_resp, e);
@@ -511,6 +521,11 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       AppendStorageError(out_resp, s);
       return;
     }
+    size_t reserve_bytes = 24;
+    for (const auto& m : members) {
+      reserve_bytes += 10 + m.size();
+    }
+    out_resp->reserve(out_resp->size() + reserve_bytes);
     AppendArrayHeader(out_resp, members.size());
     for (const auto& m : members) {
       AppendBulkString(out_resp, m);
@@ -578,6 +593,11 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       AppendStorageError(out_resp, s);
       return;
     }
+    size_t reserve_bytes = 24;
+    for (const auto& sm : items) {
+      reserve_bytes += (with_scores ? 32 : 10) + sm.member.size();
+    }
+    out_resp->reserve(out_resp->size() + reserve_bytes);
     AppendArrayHeader(out_resp, with_scores ? items.size() * 2 : items.size());
     for (const auto& sm : items) {
       AppendBulkString(out_resp, sm.member);
@@ -658,6 +678,11 @@ void CommandDispatcher::MergeMultiKeyResults(MultiKeyOp op, size_t total_keys,
         }
       }
     }
+    size_t reserve_bytes = 24;
+    for (const auto* slot : ordered) {
+      reserve_bytes += (slot && slot->has_value()) ? (10 + (*slot)->size()) : 5;
+    }
+    out_resp->reserve(out_resp->size() + reserve_bytes);
     AppendArrayHeader(out_resp, total_keys);
     for (const auto* slot : ordered) {
       if (slot && slot->has_value()) {

@@ -621,4 +621,142 @@ KV_TEST(GroupCommitConcurrentWalOpsAndReplicaRestartVersionIsolation) {
   }
 }
 
+KV_TEST(CompactSetWalEliminatesDoublePayloadAndReplaysFaithfully) {
+  kvstore::test::TempDir m_dir("wal_compact_set_m");
+  kvstore::test::TempDir s_dir("wal_compact_set_s");
+  FakeClock clock;
+  clock.Set(2000000ULL);
+
+  auto master = OpenDb(m_dir.Path(), &clock);
+  auto slave = OpenDb(s_dir.Path(), &clock);
+  ASSERT_TRUE(master != nullptr && slave != nullptr);
+
+  const uint64_t start_seq = master->LatestSequenceNumber() + 1;
+
+  // Write 200 x 4 KiB SETs (~800 KiB raw payload). Without WAL deduplication, Put + PutLogData
+  // writes >1.6 MiB into the live WAL; compact SET LogData must keep live WAL under 1.05 MiB.
+  const std::string val_4k(4096, 'Z');
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_TRUE(master->Set("big_" + std::to_string(i), val_4k).ok());
+  }
+
+  uint64_t live_wal_bytes = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(m_dir.Path())) {
+    if (entry.is_regular_file() && entry.path().extension() == ".log") {
+      live_wal_bytes += entry.file_size();
+    }
+  }
+  EXPECT_GE(live_wal_bytes, uint64_t{800 * 1024});
+  EXPECT_LT(live_wal_bytes, uint64_t{1050 * 1024});
+
+  // Also test edge cases (empty value, binary value, TTL) + concurrent group commit with other ops.
+  const std::string bin_key("bk\0\r\n", 5);
+  const std::string bin_val("bv\0\xff\x01\r\n", 7);
+  ASSERT_TRUE(master->Set("empty_k", "").ok());
+  ASSERT_TRUE(master->Set(bin_key, bin_val).ok());
+  SetOptions ttl_opts;
+  ttl_opts.ttl_ms = 60000;
+  ASSERT_TRUE(master->Set("ttl_k", "alive", ttl_opts).ok());
+
+  std::vector<std::thread> writers;
+  writers.emplace_back([&]() {
+    for (int i = 0; i < 60; ++i) {
+      (void)master->Set("conc_set_" + std::to_string(i), "v_" + std::to_string(i));
+    }
+  });
+  writers.emplace_back([&]() {
+    int64_t out = 0;
+    for (int i = 0; i < 60; ++i) {
+      (void)master->IncrBy("conc_cnt", 1, &out);
+    }
+  });
+  writers.emplace_back([&]() {
+    int64_t added = 0;
+    for (int i = 0; i < 60; ++i) {
+      (void)master->HSet("conc_h", {{"f" + std::to_string(i), "hv" + std::to_string(i)}}, &added);
+    }
+  });
+  for (auto& t : writers) t.join();
+
+  // Replay everything from WAL onto slave and verify bit-for-bit convergence.
+  std::unique_ptr<WalStream> stream;
+  bool gap = false;
+  ASSERT_TRUE(master->OpenWalStream(start_seq, &stream, &gap).ok());
+  ASSERT_TRUE(!gap);
+  for (;;) {
+    WalEntry entry;
+    bool has_entry = false;
+    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
+    ASSERT_TRUE(!gap);
+    if (!has_entry) break;
+    ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
+  }
+
+  std::optional<std::string> v;
+  ASSERT_TRUE(slave->Get("big_0", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, val_4k);
+  ASSERT_TRUE(slave->Get("big_199", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, val_4k);
+  ASSERT_TRUE(slave->Get("empty_k", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string(""));
+  ASSERT_TRUE(slave->Get(bin_key, &v).ok() && v.has_value());
+  EXPECT_EQ(*v, bin_val);
+  ASSERT_TRUE(slave->Get("ttl_k", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("alive"));
+  int64_t ttl_sec = 0;
+  ASSERT_TRUE(slave->Ttl("ttl_k", &ttl_sec).ok());
+  EXPECT_EQ(ttl_sec, int64_t{60});
+
+  ASSERT_TRUE(slave->Get("conc_cnt", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("60"));
+  ASSERT_TRUE(slave->Get("conc_set_59", &v).ok() && v.has_value());
+  EXPECT_EQ(*v, std::string("v_59"));
+  std::vector<FieldValue> hfields;
+  ASSERT_TRUE(slave->HGetAll("conc_h", &hfields).ok());
+  EXPECT_EQ(hfields.size(), size_t{60});
+}
+
+KV_TEST(ArchivedWalSizeLimitEnforcedPromptlyOnFlush) {
+  kvstore::test::TempDir dir("wal_trim_prompt");
+  // Default-style long TTL (3600s) + tight 1 MiB size limit: RocksDB's built-in 600s purge
+  // throttle would skip trimming completely for 10 minutes without active post-flush enforcement.
+  auto db = OpenDb(dir.Path(), nullptr, /*wal_ttl_sec=*/3600, /*wal_size_mb=*/1);
+  ASSERT_TRUE(db != nullptr);
+
+  const uint64_t first_seq = db->LatestSequenceNumber() + 1;
+  const std::string payload(4096, 'W');
+
+  // 12 flushes x 64 x 4 KiB = ~3 MiB archived WAL across 12 files (~260 KiB each).
+  for (int batch = 0; batch < 12; ++batch) {
+    for (int i = 0; i < 64; ++i) {
+      ASSERT_TRUE(db->Set("k_" + std::to_string(i), payload).ok());
+    }
+    ASSERT_TRUE(db->FlushAll().ok());
+  }
+
+  uint64_t archived_bytes = 0;
+  const std::filesystem::path archive_dir = std::filesystem::path(dir.Path()) / "archive";
+  if (std::filesystem::exists(archive_dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(archive_dir)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".log") {
+        archived_bytes += entry.file_size();
+      }
+    }
+  }
+  // Archived WAL must be promptly bounded to <= 1 MiB (allowing at most 1 just-flushed WAL file
+  // ~300 KiB in flight if OnFlushCompleted runs before RocksDB archives the latest file).
+  EXPECT_LT(archived_bytes, uint64_t{1400 * 1024});
+
+  // Oldest evicted sequence must cleanly report gap_detected == true.
+  std::unique_ptr<WalStream> stream;
+  bool gap = false;
+  ASSERT_TRUE(db->OpenWalStream(first_seq, &stream, &gap).ok());
+  if (!gap && stream) {
+    WalEntry entry;
+    bool has_entry = false;
+    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
+  }
+  EXPECT_TRUE(gap);
+}
+
 KV_TEST_MAIN()

@@ -286,8 +286,8 @@
         <a href="#storage" class="node-link">
           <rect x="44" y="522" width="460" height="94" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.6"/>
           <text x="274" y="544" text-anchor="middle" font-size="13" class="svg-title">StorageEngine 门面与 WAL/Checkpoint (src/storage)</text>
-          <text x="274" y="562" text-anchor="middle" font-size="11" class="svg-sub">完全隐藏 RocksDB · WriteBatch + PutLogData(WalOp) · shared_mutex 原子切库</text>
-          <text x="274" y="579" text-anchor="middle" font-size="11" class="svg-sub">WalStream 组提交解析 + 严格连续性校验 · Checkpoint OpenForReadOnly 精确 seq</text>
+          <text x="274" y="562" text-anchor="middle" font-size="11" class="svg-sub">完全隐藏 RocksDB · WriteBatch + PutLogData(KVOS/KVOP) · shared_mutex 原子切库</text>
+          <text x="274" y="579" text-anchor="middle" font-size="11" class="svg-sub">共享 LRU Block Cache / Bloom · Flush 后即时裁剪归档 WAL · Checkpoint 精确 seq</text>
           <text x="274" y="598" text-anchor="middle" font-size="11" fill="var(--amber)">延后项：后台 CompactionFilter 清理孤儿 subkey (D003) · 级联/自动选主 (D005)</text>
         </a>
 
@@ -558,6 +558,7 @@
       <a href="src/storage/rocksdb_store.cpp">src/storage/rocksdb_store.cpp</a>
       <a href="src/storage/replication_storage.cpp">src/storage/replication_storage.cpp</a>
       <a href="DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata">DECISIONS.md#D001</a>
+      <a href="DECISIONS.md#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding">DECISIONS.md#D006</a>
     </div>
   </section>
 
@@ -587,7 +588,7 @@
 
         <rect x="32" y="54" width="412" height="58" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.4"/>
         <text x="238" y="76" text-anchor="middle" font-size="12" class="svg-title">StorageEngine 写入路径 (WriteBatch + PutLogData)</text>
-        <text x="238" y="96" text-anchor="middle" font-size="10.5" class="svg-sub">单次取 now_ms · 绝对 expire_at_ms · WAL 归档保留 (TTL/Size)</text>
+        <text x="238" y="96" text-anchor="middle" font-size="10.5" class="svg-sub">SET 紧凑 13B KVOS 引用免双份 WAL · Flush 后即时执行归档 WAL 裁剪 (D006)</text>
 
         <rect x="32" y="138" width="196" height="84" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.4"/>
         <text x="130" y="160" text-anchor="middle" font-size="11.5" class="svg-title">全量快照分支 (+FULLRESYNC)</text>

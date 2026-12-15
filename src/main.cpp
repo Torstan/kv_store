@@ -29,6 +29,8 @@ void PrintUsage(const char* prog) {
       << "  --replicaof <host> <port>   Start as replica of <host>:<port>\n"
       << "  --wal-ttl-seconds <sec>     Archived WAL retention TTL in seconds (default: 3600)\n"
       << "  --wal-size-limit-mb <mb>    Archived WAL size limit in MB (default: 512)\n"
+      << "  --block-cache-mb <mb>       Shared RocksDB block cache in MB (default: 256, "
+         "0=default)\n"
       << "  --help                      Show this help message\n";
 }
 
@@ -122,6 +124,13 @@ int RunMain(int argc, char* argv[]) {
         return 1;
       }
       storage_opts.wal_size_limit_mb = v;
+    } else if (arg == "--block-cache-mb") {
+      size_t v = 0;
+      if (!ParseUnsigned(val, &v)) {
+        std::cerr << "Invalid --block-cache-mb: " << val << "\n";
+        return 1;
+      }
+      storage_opts.block_cache_mb = v;
     } else {
       std::cerr << "Unknown option: " << arg << "\n";
       PrintUsage(argv[0]);

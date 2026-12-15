@@ -27,6 +27,14 @@ inline constexpr std::string_view kReplSelfIdKey = "self_repl_id";
 inline constexpr std::string_view kReplReplicaStateKey = "replica_state";
 inline constexpr std::string_view kReplMinVersionKey = "min_version";
 
+// Compact WAL-internal LogData marker for master SET operations (reconstructed from the
+// immediately preceding PutCF on metadata_cf, avoiding double-storing large string values in WAL).
+inline constexpr std::string_view kCompactSetLogMagic = "KVOS";
+inline constexpr uint8_t kCompactSetLogVersion = 1;
+inline constexpr size_t kCompactSetLogBytes = 4 + 1 + 8;
+
+class ArchivedWalTrimmer;
+
 struct WriteContext {
   bool is_replica_apply{false};
   uint64_t override_now_ms{0};
@@ -45,6 +53,8 @@ struct StorageEngine::Impl {
   rocksdb::ColumnFamilyHandle* metadata_cf{nullptr};
   rocksdb::ColumnFamilyHandle* zset_score_cf{nullptr};
   rocksdb::ColumnFamilyHandle* repl_cf{nullptr};
+  uint32_t metadata_cf_id{0};
+  std::shared_ptr<ArchivedWalTrimmer> wal_trimmer;
   std::string self_repl_id;
   VersionGenerator version_gen;
   std::function<uint64_t()> clock_ms;
@@ -60,6 +70,7 @@ struct StorageEngine::Impl {
   StorageStatus OpenDbUnlocked();
   void CloseDbUnlocked();
   void NotifyWriteCommitted();
+  void TrimArchivedWals() const;
 
   uint64_t NowMs(const WriteContext* ctx = nullptr) const;
   uint64_t NextVersion();
@@ -71,8 +82,12 @@ struct StorageEngine::Impl {
   StorageStatus ReadCompoundForWriteAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
                                        Metadata* out);
 
+  StorageStatus CommitWriteBatch(rocksdb::WriteBatch* batch, std::string_view log_data,
+                                 WriteContext* ctx = nullptr);
   StorageStatus WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOp& op,
                                  WriteContext* ctx = nullptr);
+  StorageStatus WriteBatchWithCompactSet(rocksdb::WriteBatch* batch, uint64_t write_ts_ms,
+                                         WriteContext* ctx = nullptr);
   StorageStatus PersistReplicaStateOnlyUnlocked(std::string_view master_repl_id,
                                                 uint64_t applied_master_seq);
 
@@ -109,5 +124,7 @@ bool DecodeReplicaPersistState(std::string_view raw, ReplicaPersistState* out);
 std::string GenerateReplId();
 std::string NormalizeDbPath(std::string path);
 void CleanupTransientDirsOnOpen(const std::string& db_path);
+void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]);
+bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms);
 
 }  // namespace kvstore::storage

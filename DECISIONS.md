@@ -90,3 +90,22 @@ This file records significant architectural decisions and deliberate deferrals f
   - Snapshot iterator KV scanning for full sync: avoids DB directory swap, but incurs higher CPU/write amplification on large datasets and prolongs snapshot compaction pinning.
 - **Reversal Cost**: Medium (confined to `src/replication/` and `src/storage/` replication hooks; existing 3-CF data layout from D001 is preserved).
 - **Revisit Conditions**: If cascading replication (slave-of-slave), semi-synchronous `WAIT` durability, or Raft/Sentinel automatic failover is added in a future milestone.
+
+---
+
+## D006: Compact SET WAL Reference, Post-Flush Archived WAL Trimming, Shared Block Cache, and Geometric RESP2 Encoding
+
+- **Date**: 2026-12-15
+- **Status**: Accepted
+- **Context / Boundary**: Dual-platform benchmarking exposed two severe storage/protocol regressions: (1) `HGETALL` on 10K-field hashes degraded to 10–30 QPS (97–206 ms/op) because `RespEncoder::AppendBulkString` called exact-size `std::string::reserve()` on every element ($O(N^2)$ `memcpy`), compound scans lacked `iterate_upper_bound` / pre-reservation, and RocksDB used its small default block cache; (2) sustained 4 KiB `SET` overwrites amplified disk usage to 8.0–8.9 GiB in 6 seconds because `SET` wrote the value twice into the WAL (`Put` + `PutLogData`), `db_opts.max_total_wal_size` defaulted to `0` (2 GiB across 4 CFs), and RocksDB's `PurgeObsoleteWALFiles()` throttled archived WAL enforcement to once every 600s under `WAL_ttl_seconds = 3600`.
+- **Choice**:
+  - **Geometric RESP2 Growth & Array Pre-Reserve**: Make `RespEncoder::AppendBulkString` grow geometrically (`max(needed, capacity * 2)`) with a single stack header format, and pre-reserve output buffers once in `CommandDispatcher` for `HGETALL`, `SMEMBERS`, `LRANGE`, `ZRANGE`, and `MGET`.
+  - **Bounded Compound Scans & Shared Table/Cache Tuning**: Add `ComputePrefixUpperBound` and set `ReadOptions::iterate_upper_bound` across `HGetAll`, `SMembers`, `LRange`, and `ZRange`; skip empty-size scans, pre-reserve output vectors, and slice subkeys directly via `prefix.size()` after prefix validation. Configure a shared lazy `LRUCache` (`--block-cache-mb`, default `256` MiB), 16 KiB data blocks, 10-bit Bloom filter, and cached/pinned L0 index/filter blocks across all 4 CFs.
+  - **Compact `SET` WAL Marker (`KVOS`)**: Master `SET` attaches a 13-byte `KVOS` (`magic + version + write_ts_ms`) `PutLogData` record instead of duplicating `key` and `value`; `WalOpExtractorHandler` reconstructs the standard `WalOp{kSet}` from the immediately preceding `metadata_cf` `PutCF` while retaining full backward compatibility with legacy `KVOP` v1 WAL records and unchanged `PSYNC` wire frames.
+  - **Prompt Archived WAL Enforcement & Live WAL Cap**: Register an `EventListener` (`ArchivedWalTrimmer`) that trims `db_path/archive/*.log` against `wal_ttl_seconds` and `wal_size_limit_mb` immediately after every flush (and on `FlushAll()`), cap `max_total_wal_size` at `min(128 MiB, wal_size_limit_mb)` (or `128 MiB`), and raise `max_background_jobs` to `4`.
+- **Rationale**: Eliminates $O(N^2)$ RESP2 encoding (118–201× speedup on 10K `HGETALL`), halves `SET` WAL write volume and double 4 KiB heap copies without changing the D001 on-disk data layout or D005 replication wire protocol, and enforces `--wal-size-limit-mb` in real time (-90–92% disk footprint on 4 KiB overwrite bursts).
+- **Alternatives Considered**:
+  - Modifying vendored RocksDB `wal_manager.cc`: breaks clean upstream submodule boundary; external `EventListener` keeps `third_party/rocksdb` untouched.
+  - Adding LZ4/ZSTD compression dependencies: violates zero-external-library build contract (D004) and still would not bound uncompacted/archived WAL growth on incompressible payloads.
+- **Reversal Cost**: Low (confined to `src/protocol/resp.cpp`, `src/command/dispatcher.cpp`, and `src/storage/`; `KVOP` v1 WAL decoding and D001/D005 wire/data contracts remain unchanged).
+- **Revisit Conditions**: If compound write commands (`HSET`/`LPUSH`/`RPUSH`) also require WAL payload deduplication or if RocksDB upstream removes the 600s `WAL_size_limit_MB` purge throttle.

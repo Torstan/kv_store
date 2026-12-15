@@ -50,6 +50,9 @@ bool DecodeStringValue(std::string_view raw, uint64_t* expire_ms, std::string_vi
 // Prefix-safe internal subkey encoding in `default` CF:
 // [key_len:4B BE][user_key][version:8B BE][subkey]
 std::string EncodeSubKeyPrefix(std::string_view user_key, uint64_t version);
+// Computes the lexicographically smallest exclusive upper bound for keys starting with `prefix`.
+// Returns false only if `prefix` is empty or consists solely of 0xFF bytes.
+bool ComputePrefixUpperBound(std::string_view prefix, std::string* out);
 std::string EncodeSubKey(std::string_view user_key, uint64_t version, std::string_view subkey);
 bool DecodeSubKey(std::string_view internal_key, std::string_view* user_key, uint64_t* version,
                   std::string_view* subkey);
