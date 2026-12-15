@@ -1,4 +1,5 @@
 #include <memory>
+#include <shared_mutex>
 #include <string>
 
 #include "rocksdb/iterator.h"
@@ -9,92 +10,130 @@
 
 namespace kvstore::storage {
 
-StorageStatus StorageEngine::LPush(std::string_view key, const std::vector<std::string>& elements,
-                                   int64_t* new_len) {
+StorageStatus StorageEngine::Impl::LPushInternal(std::string_view key,
+                                                 const std::vector<std::string>& elements,
+                                                 int64_t* new_len, WriteContext* ctx) {
   if (!new_len) return StorageStatus::InvalidArgument("new_len output is null");
   if (elements.empty()) return StorageStatus::InvalidArgument("elements must not be empty");
 
+  const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForWrite(key, KeyType::kList, &meta);
+  StorageStatus s = ReadCompoundForWriteAt(key, KeyType::kList, now_ms, &meta);
   if (!s.ok()) return s;
 
   rocksdb::WriteBatch batch;
   for (const auto& elem : elements) {
     --meta.head;
     std::string subkey = EncodeSubKey(key, meta.version, EncodeListIndex(meta.head));
-    batch.Put(impl_->default_cf, subkey, elem);
+    batch.Put(default_cf, subkey, elem);
     ++meta.size;
   }
 
   std::string encoded_meta;
   meta.Encode(&encoded_meta);
-  batch.Put(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+  batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
 
-  s = impl_->WriteBatch(&batch);
+  WalOp op;
+  op.type = WalOpType::kLPush;
+  op.write_ts_ms = now_ms;
+  op.key.assign(key.data(), key.size());
+  op.items = elements;
+  s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *new_len = static_cast<int64_t>(meta.size);
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::RPush(std::string_view key, const std::vector<std::string>& elements,
-                                   int64_t* new_len) {
+StorageStatus StorageEngine::Impl::RPushInternal(std::string_view key,
+                                                 const std::vector<std::string>& elements,
+                                                 int64_t* new_len, WriteContext* ctx) {
   if (!new_len) return StorageStatus::InvalidArgument("new_len output is null");
   if (elements.empty()) return StorageStatus::InvalidArgument("elements must not be empty");
 
+  const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForWrite(key, KeyType::kList, &meta);
+  StorageStatus s = ReadCompoundForWriteAt(key, KeyType::kList, now_ms, &meta);
   if (!s.ok()) return s;
 
   rocksdb::WriteBatch batch;
   for (const auto& elem : elements) {
     std::string subkey = EncodeSubKey(key, meta.version, EncodeListIndex(meta.tail));
-    batch.Put(impl_->default_cf, subkey, elem);
+    batch.Put(default_cf, subkey, elem);
     ++meta.tail;
     ++meta.size;
   }
 
   std::string encoded_meta;
   meta.Encode(&encoded_meta);
-  batch.Put(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+  batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
 
-  s = impl_->WriteBatch(&batch);
+  WalOp op;
+  op.type = WalOpType::kRPush;
+  op.write_ts_ms = now_ms;
+  op.key.assign(key.data(), key.size());
+  op.items = elements;
+  s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *new_len = static_cast<int64_t>(meta.size);
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::LPop(std::string_view key, std::optional<std::string>* value) {
+StorageStatus StorageEngine::Impl::LPopInternal(std::string_view key,
+                                                std::optional<std::string>* value,
+                                                WriteContext* ctx) {
   if (!value) return StorageStatus::InvalidArgument("value output is null");
   value->reset();
 
+  const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kList, &meta);
+  StorageStatus s = ReadCompoundForReadAt(key, KeyType::kList, now_ms, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();
 
   std::string subkey = EncodeSubKey(key, meta.version, EncodeListIndex(meta.head));
   std::string elem;
-  rocksdb::Status rs = impl_->db->Get(rocksdb::ReadOptions(), impl_->default_cf, subkey, &elem);
+  rocksdb::Status rs = db->Get(rocksdb::ReadOptions(), default_cf, subkey, &elem);
   if (rs.IsNotFound()) return StorageStatus::Ok();
   if (!rs.ok()) return StorageStatus::IoError(rs.ToString());
 
   rocksdb::WriteBatch batch;
-  batch.Delete(impl_->default_cf, subkey);
+  batch.Delete(default_cf, subkey);
   ++meta.head;
   --meta.size;
   if (meta.size == 0) {
-    batch.Delete(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()));
+    batch.Delete(metadata_cf, rocksdb::Slice(key.data(), key.size()));
   } else {
     std::string encoded_meta;
     meta.Encode(&encoded_meta);
-    batch.Put(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+    batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
   }
 
-  s = impl_->WriteBatch(&batch);
+  WalOp op;
+  op.type = WalOpType::kLPop;
+  op.write_ts_ms = now_ms;
+  op.key.assign(key.data(), key.size());
+  s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *value = std::move(elem);
   return StorageStatus::Ok();
+}
+
+StorageStatus StorageEngine::LPush(std::string_view key, const std::vector<std::string>& elements,
+                                   int64_t* new_len) {
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  return impl_->LPushInternal(key, elements, new_len, nullptr);
+}
+
+StorageStatus StorageEngine::RPush(std::string_view key, const std::vector<std::string>& elements,
+                                   int64_t* new_len) {
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  return impl_->RPushInternal(key, elements, new_len, nullptr);
+}
+
+StorageStatus StorageEngine::LPop(std::string_view key, std::optional<std::string>* value) {
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  return impl_->LPopInternal(key, value, nullptr);
 }
 
 StorageStatus StorageEngine::LRange(std::string_view key, int64_t start, int64_t stop,
@@ -102,8 +141,9 @@ StorageStatus StorageEngine::LRange(std::string_view key, int64_t start, int64_t
   if (!out) return StorageStatus::InvalidArgument("out is null");
   out->clear();
 
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kList, &meta);
+  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kList, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();

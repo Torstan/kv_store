@@ -8,6 +8,10 @@
 #include "runtime/shard_executor.h"
 #include "storage/storage_engine.h"
 
+namespace kvstore::replication {
+class ReplicationManager;
+}  // namespace kvstore::replication
+
 namespace kvstore::server {
 
 struct ServerConfig {
@@ -18,12 +22,13 @@ struct ServerConfig {
 };
 
 // Libco-backed Redis protocol TCP server.
-// Lifetime contract: `storage` and `executor` must outlive KvStoreServer, and
-// executor.Start() must be called before Start() (and executor.Stop() after Stop()).
+// Lifetime contract: `storage`, `executor`, and optional `replication` must outlive KvStoreServer,
+// and executor.Start() must be called before Start() (and executor.Stop() after Stop()).
 class KvStoreServer {
  public:
   KvStoreServer(ServerConfig config, storage::StorageEngine& storage,
-                runtime::ShardExecutor& executor);
+                runtime::ShardExecutor& executor,
+                replication::ReplicationManager* replication = nullptr);
   ~KvStoreServer();
 
   KvStoreServer(const KvStoreServer&) = delete;

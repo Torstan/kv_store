@@ -155,10 +155,31 @@ CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
     route.kind = RouteKind::kLocal;
     return route;
   }
+  if (name == "INFO") {
+    if (argc != 1 && argc != 2) return WrongArity(cmd.args[0]);
+    route.kind = RouteKind::kAdmin;
+    return route;
+  }
+  if (name == "ROLE") {
+    if (argc != 1) return WrongArity(cmd.args[0]);
+    route.kind = RouteKind::kAdmin;
+    return route;
+  }
+  if (name == "REPLICAOF" || name == "SLAVEOF") {
+    if (argc != 3) return WrongArity(cmd.args[0]);
+    route.kind = RouteKind::kAdmin;
+    return route;
+  }
+  if (name == "PSYNC") {
+    if (argc != 3 && argc != 4) return WrongArity(cmd.args[0]);
+    route.kind = RouteKind::kPsync;
+    return route;
+  }
   if (name == "DEL") {
     if (argc < 2) return WrongArity(cmd.args[0]);
     route.kind = RouteKind::kMultiKey;
     route.multi_op = MultiKeyOp::kDel;
+    route.is_write = true;
     return route;
   }
   if (name == "EXISTS") {
@@ -179,12 +200,14 @@ CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
       name == "SMEMBERS") {
     if (argc != 2) return WrongArity(cmd.args[0]);
     route.kind = RouteKind::kSingleKey;
+    route.is_write = (name == "LPOP");
     return route;
   }
   if (name == "EXPIRE" || name == "INCRBY" || name == "HGET" || name == "SISMEMBER" ||
       name == "ZSCORE") {
     if (argc != 3) return WrongArity(cmd.args[0]);
     route.kind = RouteKind::kSingleKey;
+    route.is_write = (name == "EXPIRE" || name == "INCRBY");
     return route;
   }
   if (name == "SET") {
@@ -195,17 +218,20 @@ CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
       return SyntaxError();
     }
     route.kind = RouteKind::kSingleKey;
+    route.is_write = true;
     return route;
   }
   if (name == "HSET" || name == "ZADD") {
     if (argc < 4 || ((argc - 2) % 2) != 0) return WrongArity(cmd.args[0]);
     route.kind = RouteKind::kSingleKey;
+    route.is_write = true;
     return route;
   }
   if (name == "HDEL" || name == "LPUSH" || name == "RPUSH" || name == "SADD" || name == "SREM" ||
       name == "ZREM") {
     if (argc < 3) return WrongArity(cmd.args[0]);
     route.kind = RouteKind::kSingleKey;
+    route.is_write = true;
     return route;
   }
   if (name == "LRANGE") {

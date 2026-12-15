@@ -69,9 +69,14 @@ class VersionGenerator {
  public:
   VersionGenerator() = default;
   uint64_t Next(uint64_t now_us) noexcept;
+  uint64_t Current() const noexcept;
+  void AdvanceAtLeast(uint64_t min_version) noexcept;
 
  private:
   std::atomic<uint64_t> last_{0};
 };
+
+// Incremental IEEE 802.3 CRC32 checksum (pass 0 for initial call).
+uint32_t Crc32(std::string_view data, uint32_t init = 0) noexcept;
 
 }  // namespace kvstore::storage

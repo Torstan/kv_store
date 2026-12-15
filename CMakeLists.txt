@@ -141,6 +141,7 @@ target_include_directories(kvstore_encoding PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(kvstore_encoding PRIVATE kvstore_warnings kvstore_sanitizer_flags)
 
 add_library(kvstore_storage STATIC
+    src/storage/replication_storage.cpp
     src/storage/rocksdb_store.cpp
     src/storage/storage_engine.cpp
     src/storage/type_generic.cpp
@@ -148,7 +149,8 @@ add_library(kvstore_storage STATIC
     src/storage/type_hash.cpp
     src/storage/type_list.cpp
     src/storage/type_set.cpp
-    src/storage/type_zset.cpp)
+    src/storage/type_zset.cpp
+    src/storage/wal_op.cpp)
 target_include_directories(kvstore_storage PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(kvstore_storage SYSTEM PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rocksdb/include")
@@ -163,11 +165,19 @@ target_link_libraries(kvstore_command
     PUBLIC kvstore_protocol kvstore_storage
     PRIVATE kvstore_warnings kvstore_sanitizer_flags)
 
+add_library(kvstore_replication STATIC
+    src/replication/repl_protocol.cpp
+    src/replication/replication_manager.cpp)
+target_include_directories(kvstore_replication PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(kvstore_replication
+    PUBLIC kvstore_protocol kvstore_storage kvstore_runtime
+    PRIVATE Threads::Threads kvstore_warnings kvstore_sanitizer_flags)
+
 add_library(kvstore_server_lib STATIC
     src/server/server.cpp)
 target_include_directories(kvstore_server_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kvstore_server_lib
-    PUBLIC kvstore_command kvstore_runtime
+    PUBLIC kvstore_command kvstore_replication kvstore_runtime
     PRIVATE libco_runtime Threads::Threads kvstore_warnings kvstore_sanitizer_flags)
 
 add_executable(kvstore_server src/main.cpp)
@@ -189,8 +199,10 @@ if(KVSTORE_BUILD_TESTS)
   add_kvstore_test(test_mpsc_queue tests/test_mpsc_queue.cpp kvstore_runtime)
   add_kvstore_test(test_resp tests/test_resp.cpp kvstore_protocol)
   add_kvstore_test(test_storage tests/test_storage.cpp kvstore_storage)
+  add_kvstore_test(test_wal_op tests/test_wal_op.cpp kvstore_storage)
   add_kvstore_test(test_shard_executor tests/test_shard_executor.cpp kvstore_runtime kvstore_command kvstore_storage)
   add_kvstore_test(test_server_e2e tests/test_server_e2e.cpp kvstore_server_lib)
+  add_kvstore_test(test_replication_e2e tests/test_replication_e2e.cpp kvstore_server_lib)
 
   find_program(BASH_EXECUTABLE bash)
   find_program(TCLSH_EXECUTABLE tclsh)

@@ -251,4 +251,30 @@ uint64_t VersionGenerator::Next(uint64_t now_us) noexcept {
   }
 }
 
+uint64_t VersionGenerator::Current() const noexcept {
+  return last_.load(std::memory_order_acquire);
+}
+
+void VersionGenerator::AdvanceAtLeast(uint64_t min_version) noexcept {
+  uint64_t cur = last_.load(std::memory_order_relaxed);
+  while (cur < min_version) {
+    if (last_.compare_exchange_weak(cur, min_version, std::memory_order_acq_rel,
+                                    std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
+uint32_t Crc32(std::string_view data, uint32_t init) noexcept {
+  uint32_t crc = ~init;
+  for (unsigned char b : data) {
+    crc ^= static_cast<uint32_t>(b);
+    for (int bit = 0; bit < 8; ++bit) {
+      const uint32_t mask = -(crc & 1U);
+      crc = (crc >> 1U) ^ (0xEDB88320U & mask);
+    }
+  }
+  return ~crc;
+}
+
 }  // namespace kvstore::storage

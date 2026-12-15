@@ -1,5 +1,6 @@
 #include <cmath>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -13,8 +14,9 @@
 
 namespace kvstore::storage {
 
-StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreMember>& members,
-                                  int64_t* added_count) {
+StorageStatus StorageEngine::Impl::ZAddInternal(std::string_view key,
+                                                const std::vector<ScoreMember>& members,
+                                                int64_t* added_count, WriteContext* ctx) {
   if (!added_count) return StorageStatus::InvalidArgument("added_count output is null");
   *added_count = 0;
   if (members.empty()) return StorageStatus::Ok();
@@ -26,8 +28,9 @@ StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreM
     }
   }
 
+  const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForWrite(key, KeyType::kZSet, &meta);
+  StorageStatus s = ReadCompoundForWriteAt(key, KeyType::kZSet, now_ms, &meta);
   if (!s.ok()) return s;
 
   // Deduplicate repeated members in one ZADD (last score wins).
@@ -52,8 +55,7 @@ StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreM
     double old_score = 0.0;
     if (existed_before) {
       std::string old_raw;
-      rocksdb::Status rs =
-          impl_->db->Get(rocksdb::ReadOptions(), impl_->default_cf, member_subkey, &old_raw);
+      rocksdb::Status rs = db->Get(rocksdb::ReadOptions(), default_cf, member_subkey, &old_raw);
       if (rs.ok()) {
         if (!DecodeRawDouble(old_raw, &old_score)) {
           return StorageStatus::IoError("corrupted zset member score");
@@ -70,7 +72,7 @@ StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreM
       if (!EncodeZSetScoreKey(key, meta.version, old_score, member, &old_score_key)) {
         return StorageStatus::IoError("failed to encode old zset score key");
       }
-      batch.Delete(impl_->zset_score_cf, old_score_key);
+      batch.Delete(zset_score_cf, old_score_key);
     } else {
       ++added;
     }
@@ -81,8 +83,8 @@ StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreM
         !EncodeZSetScoreKey(key, meta.version, new_score, member, &new_score_key)) {
       return StorageStatus::InvalidArgument("ERR value is not a valid float");
     }
-    batch.Put(impl_->default_cf, member_subkey, new_raw);
-    batch.Put(impl_->zset_score_cf, new_score_key, rocksdb::Slice());
+    batch.Put(default_cf, member_subkey, new_raw);
+    batch.Put(zset_score_cf, new_score_key, rocksdb::Slice());
     changed = true;
   }
 
@@ -91,22 +93,29 @@ StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreM
   meta.size += static_cast<uint64_t>(added);
   std::string encoded_meta;
   meta.Encode(&encoded_meta);
-  batch.Put(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+  batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
 
-  s = impl_->WriteBatch(&batch);
+  WalOp op;
+  op.type = WalOpType::kZAdd;
+  op.write_ts_ms = now_ms;
+  op.key.assign(key.data(), key.size());
+  op.score_members = members;
+  s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *added_count = added;
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::ZRem(std::string_view key, const std::vector<std::string>& members,
-                                  int64_t* removed_count) {
+StorageStatus StorageEngine::Impl::ZRemInternal(std::string_view key,
+                                                const std::vector<std::string>& members,
+                                                int64_t* removed_count, WriteContext* ctx) {
   if (!removed_count) return StorageStatus::InvalidArgument("removed_count output is null");
   *removed_count = 0;
   if (members.empty()) return StorageStatus::Ok();
 
+  const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kZSet, &meta);
+  StorageStatus s = ReadCompoundForReadAt(key, KeyType::kZSet, now_ms, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -119,8 +128,7 @@ StorageStatus StorageEngine::ZRem(std::string_view key, const std::vector<std::s
   for (std::string_view member : unique_members) {
     std::string member_subkey = EncodeSubKey(key, meta.version, member);
     std::string old_raw;
-    rocksdb::Status rs =
-        impl_->db->Get(rocksdb::ReadOptions(), impl_->default_cf, member_subkey, &old_raw);
+    rocksdb::Status rs = db->Get(rocksdb::ReadOptions(), default_cf, member_subkey, &old_raw);
     if (rs.IsNotFound()) continue;
     if (!rs.ok()) return StorageStatus::IoError(rs.ToString());
 
@@ -132,8 +140,8 @@ StorageStatus StorageEngine::ZRem(std::string_view key, const std::vector<std::s
     if (!EncodeZSetScoreKey(key, meta.version, old_score, member, &old_score_key)) {
       return StorageStatus::IoError("failed to encode zset score key");
     }
-    batch.Delete(impl_->default_cf, member_subkey);
-    batch.Delete(impl_->zset_score_cf, old_score_key);
+    batch.Delete(default_cf, member_subkey);
+    batch.Delete(zset_score_cf, old_score_key);
     ++removed;
   }
 
@@ -143,17 +151,34 @@ StorageStatus StorageEngine::ZRem(std::string_view key, const std::vector<std::s
                   ? (meta.size - static_cast<uint64_t>(removed))
                   : 0;
   if (meta.size == 0) {
-    batch.Delete(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()));
+    batch.Delete(metadata_cf, rocksdb::Slice(key.data(), key.size()));
   } else {
     std::string encoded_meta;
     meta.Encode(&encoded_meta);
-    batch.Put(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+    batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
   }
 
-  s = impl_->WriteBatch(&batch);
+  WalOp op;
+  op.type = WalOpType::kZRem;
+  op.write_ts_ms = now_ms;
+  op.key.assign(key.data(), key.size());
+  op.items = members;
+  s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *removed_count = removed;
   return StorageStatus::Ok();
+}
+
+StorageStatus StorageEngine::ZAdd(std::string_view key, const std::vector<ScoreMember>& members,
+                                  int64_t* added_count) {
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  return impl_->ZAddInternal(key, members, added_count, nullptr);
+}
+
+StorageStatus StorageEngine::ZRem(std::string_view key, const std::vector<std::string>& members,
+                                  int64_t* removed_count) {
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
+  return impl_->ZRemInternal(key, members, removed_count, nullptr);
 }
 
 StorageStatus StorageEngine::ZScore(std::string_view key, std::string_view member,
@@ -161,8 +186,9 @@ StorageStatus StorageEngine::ZScore(std::string_view key, std::string_view membe
   if (!score) return StorageStatus::InvalidArgument("score output is null");
   score->reset();
 
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kZSet, &meta);
+  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kZSet, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -186,8 +212,9 @@ StorageStatus StorageEngine::ZRange(std::string_view key, int64_t start, int64_t
   if (!out) return StorageStatus::InvalidArgument("out is null");
   out->clear();
 
+  std::shared_lock<std::shared_mutex> lk(impl_->db_mu);
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kZSet, &meta);
+  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kZSet, impl_->NowMs(), &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();

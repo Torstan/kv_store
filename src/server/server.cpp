@@ -9,13 +9,16 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -25,6 +28,7 @@
 #include "co_routine.h"
 #include "command/dispatcher.h"
 #include "protocol/resp.h"
+#include "replication/replication_manager.h"
 #include "runtime/mpsc_block_queue.h"
 #include "task.h"
 #include "thread_worker.h"
@@ -124,13 +128,47 @@ struct PendingRequest {
   size_t remaining{0};
 };
 
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::toupper(static_cast<unsigned char>(a[i])) !=
+        std::toupper(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParseUint64Strict(std::string_view s, uint64_t* out) {
+  if (s.empty() || !out) return false;
+  uint64_t v = 0;
+  auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+  if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
+  *out = v;
+  return true;
+}
+
+std::string GetPeerIp(int fd) {
+  sockaddr_in peer{};
+  socklen_t len = sizeof(peer);
+  if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0) {
+    char ip_buf[INET_ADDRSTRLEN] = {};
+    if (::inet_ntop(AF_INET, &peer.sin_addr, ip_buf, sizeof(ip_buf)) != nullptr) {
+      return std::string(ip_buf);
+    }
+  }
+  return "127.0.0.1";
+}
+
 class IoWorker {
  public:
   IoWorker(size_t worker_id, storage::StorageEngine& storage, runtime::ShardExecutor& executor,
-           std::atomic<size_t>& active_conn_counter, size_t max_connections)
+           replication::ReplicationManager* replication, std::atomic<size_t>& active_conn_counter,
+           size_t max_connections)
       : worker_id_(worker_id),
         storage_(storage),
         executor_(executor),
+        replication_(replication),
         active_conn_counter_(active_conn_counter),
         max_connections_(max_connections),
         completions_(executor.ShardCount()) {}
@@ -323,15 +361,69 @@ class IoWorker {
     return true;
   }
 
-  void ExecuteCommand(const protocol::CommandArgs& cmd, co::CoCond& reply_cond,
-                      std::string* out_buf) {
-    auto route = command::CommandDispatcher::Classify(cmd);
+  void ExecuteAdminCommand(const protocol::CommandArgs& cmd, std::string* out_buf) {
+    if (!replication_) {
+      protocol::RespEncoder::AppendError(out_buf, "ERR replication is not enabled");
+      return;
+    }
+    if (EqualsIgnoreCaseAscii(cmd.args[0], "INFO")) {
+      if (cmd.args.size() == 1 || EqualsIgnoreCaseAscii(cmd.args[1], "replication") ||
+          EqualsIgnoreCaseAscii(cmd.args[1], "all") ||
+          EqualsIgnoreCaseAscii(cmd.args[1], "default")) {
+        protocol::RespEncoder::AppendBulkString(out_buf, replication_->FormatInfoReplication());
+      } else {
+        protocol::RespEncoder::AppendBulkString(out_buf, "");
+      }
+      return;
+    }
+    if (EqualsIgnoreCaseAscii(cmd.args[0], "ROLE")) {
+      replication_->FormatRoleReply(out_buf);
+      return;
+    }
+    if (EqualsIgnoreCaseAscii(cmd.args[0], "REPLICAOF") ||
+        EqualsIgnoreCaseAscii(cmd.args[0], "SLAVEOF")) {
+      if (EqualsIgnoreCaseAscii(cmd.args[1], "NO") && EqualsIgnoreCaseAscii(cmd.args[2], "ONE")) {
+        auto s = replication_->PromoteToMaster();
+        if (!s.ok()) {
+          protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
+        } else {
+          protocol::RespEncoder::AppendSimpleString(out_buf, "OK");
+        }
+        return;
+      }
+      uint64_t port = 0;
+      if (!ParseUint64Strict(cmd.args[2], &port) || port == 0 || port > 65535) {
+        protocol::RespEncoder::AppendError(out_buf, "ERR invalid master port");
+        return;
+      }
+      auto s = replication_->ReplicaOf(cmd.args[1], static_cast<uint16_t>(port));
+      if (!s.ok()) {
+        protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
+      } else {
+        protocol::RespEncoder::AppendSimpleString(out_buf, "OK");
+      }
+      return;
+    }
+    protocol::RespEncoder::AppendError(out_buf, "ERR unsupported admin command");
+  }
+
+  void ExecuteCommand(const protocol::CommandArgs& cmd, const command::CommandRoute& route,
+                      co::CoCond& reply_cond, std::string* out_buf) {
     if (route.kind == command::RouteKind::kError) {
       out_buf->append(route.error_resp);
       return;
     }
     if (route.kind == command::RouteKind::kLocal) {
       command::CommandDispatcher::ExecuteLocal(cmd, out_buf);
+      return;
+    }
+    if (route.kind == command::RouteKind::kAdmin) {
+      ExecuteAdminCommand(cmd, out_buf);
+      return;
+    }
+    if (replication_ && replication_->IsReplica() && route.is_write) {
+      protocol::RespEncoder::AppendError(out_buf,
+                                         "READONLY You can't write against a read only replica.");
       return;
     }
     if (route.kind == command::RouteKind::kSingleKey) {
@@ -405,6 +497,7 @@ class IoWorker {
 
         out_buf.clear();
         bool protocol_error = false;
+        bool handed_off = false;
         for (;;) {
           protocol::CommandArgs cmd;
           std::string err_msg;
@@ -415,8 +508,52 @@ class IoWorker {
             protocol_error = true;
             break;
           }
-          ExecuteCommand(cmd, reply_cond, &out_buf);
+          auto route = command::CommandDispatcher::Classify(cmd);
+          if (route.kind == command::RouteKind::kPsync) {
+            if (!out_buf.empty()) {
+              if (!WriteAll(fd, handle.watcher, out_buf)) {
+                protocol_error = true;
+                break;
+              }
+              out_buf.clear();
+            }
+            if (!replication_) {
+              protocol::RespEncoder::AppendError(&out_buf, "ERR replication is not enabled");
+              continue;
+            }
+            uint64_t next_seq = 0;
+            uint64_t slave_port = 0;
+            if (!ParseUint64Strict(cmd.args[2], &next_seq) ||
+                (cmd.args.size() == 4 &&
+                 (!ParseUint64Strict(cmd.args[3], &slave_port) || slave_port > 65535))) {
+              protocol::RespEncoder::AppendError(&out_buf, "ERR invalid PSYNC arguments");
+              continue;
+            }
+            std::string handoff_err;
+            std::string peer_ip = GetPeerIp(fd);
+            // Detach fd from libco reactor before transferring socket ownership to FeedSession.
+            handle.watcher.detach();
+            if (replication_->AcceptReplicaConnection(fd, std::move(peer_ip), cmd.args[1], next_seq,
+                                                      static_cast<uint16_t>(slave_port),
+                                                      &handoff_err)) {
+              handed_off = true;
+              break;
+            }
+            protocol::RespEncoder::AppendError(
+                &out_buf, handoff_err.empty() ? "ERR PSYNC rejected" : handoff_err);
+            continue;
+          }
+          ExecuteCommand(cmd, route, reply_cond, &out_buf);
           if (stopping_.load(std::memory_order_acquire)) break;
+        }
+
+        if (handed_off) {
+          live_conns_.erase(&handle);
+          active_conn_counter_.fetch_sub(1, std::memory_order_relaxed);
+          if (stopping_.load(std::memory_order_acquire) && live_conns_.empty()) {
+            Wake();
+          }
+          return;
         }
 
         if (!out_buf.empty() && !WriteAll(fd, handle.watcher, out_buf)) {
@@ -451,6 +588,7 @@ class IoWorker {
   size_t worker_id_{0};
   storage::StorageEngine& storage_;
   runtime::ShardExecutor& executor_;
+  replication::ReplicationManager* replication_{nullptr};
   std::atomic<size_t>& active_conn_counter_;
   size_t max_connections_{4096};
 
@@ -475,6 +613,7 @@ struct KvStoreServer::Impl {
   ServerConfig config;
   storage::StorageEngine& storage;
   runtime::ShardExecutor& executor;
+  replication::ReplicationManager* replication{nullptr};
 
   std::atomic<bool> running{false};
   std::atomic<bool> accept_stopping{false};
@@ -487,8 +626,9 @@ struct KvStoreServer::Impl {
   std::vector<std::unique_ptr<IoWorker>> workers;
   std::thread accept_thread;
 
-  Impl(ServerConfig cfg, storage::StorageEngine& st, runtime::ShardExecutor& ex)
-      : config(std::move(cfg)), storage(st), executor(ex) {}
+  Impl(ServerConfig cfg, storage::StorageEngine& st, runtime::ShardExecutor& ex,
+       replication::ReplicationManager* repl)
+      : config(std::move(cfg)), storage(st), executor(ex), replication(repl) {}
 
   void CloseAcceptResources() {
     if (listen_fd >= 0) {
@@ -580,8 +720,9 @@ struct KvStoreServer::Impl {
 };
 
 KvStoreServer::KvStoreServer(ServerConfig config, storage::StorageEngine& storage,
-                             runtime::ShardExecutor& executor)
-    : impl_(std::make_unique<Impl>(std::move(config), storage, executor)) {}
+                             runtime::ShardExecutor& executor,
+                             replication::ReplicationManager* replication)
+    : impl_(std::make_unique<Impl>(std::move(config), storage, executor, replication)) {}
 
 KvStoreServer::~KvStoreServer() { Stop(); }
 
@@ -616,7 +757,7 @@ bool KvStoreServer::Start(std::string* error_msg) {
   impl_->workers.clear();
   impl_->workers.reserve(io_count);
   for (size_t i = 0; i < io_count; ++i) {
-    auto worker = std::make_unique<IoWorker>(i, impl_->storage, impl_->executor,
+    auto worker = std::make_unique<IoWorker>(i, impl_->storage, impl_->executor, impl_->replication,
                                              impl_->active_conns, impl_->config.max_connections);
     if (!worker->Start(error_msg)) {
       for (auto& w : impl_->workers) w->StopAndJoin();

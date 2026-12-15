@@ -17,6 +17,8 @@ enum class RouteKind : uint8_t {
   kLocal = 1,
   kSingleKey = 2,
   kMultiKey = 3,
+  kAdmin = 4,
+  kPsync = 5,
 };
 
 enum class MultiKeyOp : uint8_t {
@@ -29,6 +31,7 @@ enum class MultiKeyOp : uint8_t {
 struct CommandRoute {
   RouteKind kind{RouteKind::kError};
   MultiKeyOp multi_op{MultiKeyOp::kNone};
+  bool is_write{false};
   std::string error_resp;
 };
 

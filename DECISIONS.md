@@ -70,3 +70,23 @@ This file records significant architectural decisions and deliberate deferrals f
 - **Rationale**: Guarantees exact RocksDB source version control without relying on system Homebrew packages, avoids duplicating or mutating `libco`, and isolates third-party compiler warnings from project lint/build gates.
 - **Reversal Cost**: Low (build-system-only change in `CMakeLists.txt`).
 - **Revisit Conditions**: If deploying in CI environments without local `/Users/ginobili/code/self/libco` (convert `libco` to a submodule or FetchContent dependency).
+
+---
+
+## D005: Asynchronous Master-Slave Replication via RocksDB Checkpoint Full Sync and WAL Logical-Op Incremental Sync
+
+- **Date**: 2026-12-15
+- **Status**: Accepted
+- **Context / Boundary**: `src/storage/`, `src/replication/`, `src/command/`, and `src/server/` collaborate to provide asynchronous master-slave replication with full sync, WAL-based incremental sync, and eventual consistency across 1-to-N replicas without blocking `libco` client I/O threads or violating `ShardExecutor`'s single-owner-per-key invariant.
+- **Choice**:
+  - **4th Column Family (`replication`) & `atomic_flush = true`**: Add a `replication` CF inside the existing RocksDB instance (opened seamlessly via `create_missing_column_families = true`) to store `self_repl_id`, `min_version`, and durable `replica_state` (`master_repl_id`, `applied_master_seq`). Enable `db_opts.atomic_flush = true` and configurable archived WAL retention (`--wal-ttl-seconds`, default `3600`; `--wal-size-limit-mb`, default `512`).
+  - **Full Sync via RocksDB `Checkpoint`**: Master creates a hard-linked `Checkpoint`, opens it momentarily with `DB::OpenForReadOnly` to read the exact recovered `exact_seq` (avoiding `CreateCheckpoint`'s pre-flush sequence skew under concurrent writes), streams SST/MANIFEST files with per-file CRC32 checksums, and Slave atomically swaps its RocksDB directory under `StorageEngine`'s `std::shared_mutex` unique lock before resuming incremental sync strictly at `exact_seq + 1`.
+  - **Incremental Sync via Logical `WalOp` in `WriteBatch::PutLogData`**: Every `StorageEngine` write attaches a binary-safe versioned logical `WalOp` (`KVOP`) containing Master's `write_ts_ms` and absolute `expire_at_ms` via `WriteBatch::PutLogData`. Master tails WAL with `DB::GetUpdatesSince()` + `WriteBatch::Handler::LogData`, enforces strict sequence continuity (`batch.sequence == expected_next_seq`) to detect WAL eviction and fall back to full sync, and streams CRC32-checked frames.
+  - **Exactly-Once Atomic Replay & Deterministic TTL**: Slave routes each received `WalOp` through `ShardExecutor` (using dedicated producer slot `io_threads`) to preserve single-owner-per-key ordering with concurrent client reads, evaluates passive TTL expiration against `op.write_ts_ms`, and commits both the data mutation and updated `replica_state` in one atomic `WriteBatch`.
+  - **Control Plane & Socket Handoff**: Reuse the main RESP2 TCP port for `REPLICAOF`/`SLAVEOF`, `INFO replication`, `ROLE`, and internal `PSYNC`. Replicas enforce read-only mode (`-READONLY`) on client writes. Upon `PSYNC`, `IoWorker` detaches and hands off the client socket fd to a dedicated `ReplicationManager` `FeedSession` thread so bulk file transfer and WAL tailing never stall `libco` event loops. Cascading replication and automatic failover/sentinel remain explicitly out of scope.
+- **Rationale**: Combines fast SST-level full seeding with clean logical-command WAL replay, eliminates duplicate execution of non-idempotent commands (`INCRBY`, `LPUSH`, `RPUSH`, `LPOP`) across Checkpoint boundaries and slave crashes, prevents TTL/clock-skew divergence, and keeps RocksDB and `libco` boundaries strictly decoupled.
+- **Alternatives Considered**:
+  - Physical CF-level `PutCF`/`DeleteCF` WAL replay: simpler TTL handling, but does not expose logical command ops from WAL as requested.
+  - Snapshot iterator KV scanning for full sync: avoids DB directory swap, but incurs higher CPU/write amplification on large datasets and prolongs snapshot compaction pinning.
+- **Reversal Cost**: Medium (confined to `src/replication/` and `src/storage/` replication hooks; existing 3-CF data layout from D001 is preserved).
+- **Revisit Conditions**: If cascading replication (slave-of-slave), semi-synchronous `WAIT` durability, or Raft/Sentinel automatic failover is added in a future milestone.

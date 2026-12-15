@@ -1,42 +1,113 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "rocksdb/db.h"
 #include "storage/encoding.h"
 #include "storage/storage_engine.h"
+#include "storage/wal_op.h"
 
 namespace kvstore::storage {
 
 inline constexpr const char* kMetadataColumnFamily = "metadata";
 inline constexpr const char* kZSetScoreColumnFamily = "zset_score";
+inline constexpr const char* kReplicationColumnFamily = "replication";
+
+inline constexpr std::string_view kReplSelfIdKey = "self_repl_id";
+inline constexpr std::string_view kReplReplicaStateKey = "replica_state";
+inline constexpr std::string_view kReplMinVersionKey = "min_version";
+
+struct WriteContext {
+  bool is_replica_apply{false};
+  uint64_t override_now_ms{0};
+  std::string_view replica_master_repl_id;
+  uint64_t replica_seq_end{0};
+  bool batch_committed{false};
+};
 
 // Private RocksDB state owned by StorageEngine::Impl.
 // Never included by public headers or modules outside src/storage/.
 struct StorageEngine::Impl {
+  StorageOptions options;
+  mutable std::shared_mutex db_mu;
   std::unique_ptr<rocksdb::DB> db;
   rocksdb::ColumnFamilyHandle* default_cf{nullptr};
   rocksdb::ColumnFamilyHandle* metadata_cf{nullptr};
   rocksdb::ColumnFamilyHandle* zset_score_cf{nullptr};
+  rocksdb::ColumnFamilyHandle* repl_cf{nullptr};
+  std::string self_repl_id;
   VersionGenerator version_gen;
   std::function<uint64_t()> clock_ms;
 
+  // Monotonic sequence tracker + CV for lock-order-safe WAL waiter wakeup (never acquires db_mu
+  // under write_mu).
+  mutable std::mutex write_mu;
+  mutable std::condition_variable write_cv;
+  std::atomic<uint64_t> last_committed_seq{0};
+
   ~Impl();
 
-  uint64_t NowMs() const;
+  StorageStatus OpenDbUnlocked();
+  void CloseDbUnlocked();
+  void NotifyWriteCommitted();
+
+  uint64_t NowMs(const WriteContext* ctx = nullptr) const;
   uint64_t NextVersion();
 
-  StorageStatus ReadMetadata(std::string_view key, Metadata* out,
-                             std::string* raw_out = nullptr) const;
-  StorageStatus ReadCompoundForRead(std::string_view key, KeyType expected_type,
-                                    Metadata* out) const;
-  StorageStatus ReadCompoundForWrite(std::string_view key, KeyType expected_type, Metadata* out);
+  StorageStatus ReadMetadataAt(std::string_view key, uint64_t now_ms, Metadata* out,
+                               std::string* raw_out = nullptr) const;
+  StorageStatus ReadCompoundForReadAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
+                                      Metadata* out) const;
+  StorageStatus ReadCompoundForWriteAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
+                                       Metadata* out);
 
-  StorageStatus WriteBatch(rocksdb::WriteBatch* batch);
+  StorageStatus WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOp& op,
+                                 WriteContext* ctx = nullptr);
+  StorageStatus PersistReplicaStateOnlyUnlocked(std::string_view master_repl_id,
+                                                uint64_t applied_master_seq);
+
+  // Internal unlocked write implementations (caller holds shared_lock<db_mu>).
+  StorageStatus DeleteInternal(std::string_view key, bool* deleted, WriteContext* ctx);
+  StorageStatus PExpireAtInternal(std::string_view key, uint64_t expire_at_ms, bool* updated,
+                                  WriteContext* ctx);
+  StorageStatus SetWithExpireAtInternal(std::string_view key, std::string_view value,
+                                        uint64_t expire_at_ms, WriteContext* ctx);
+  StorageStatus IncrByInternal(std::string_view key, int64_t delta, int64_t* new_value,
+                               WriteContext* ctx);
+  StorageStatus HSetInternal(std::string_view key, const std::vector<FieldValue>& fields,
+                             int64_t* added_count, WriteContext* ctx);
+  StorageStatus HDelInternal(std::string_view key, const std::vector<std::string>& fields,
+                             int64_t* removed_count, WriteContext* ctx);
+  StorageStatus LPushInternal(std::string_view key, const std::vector<std::string>& elements,
+                              int64_t* new_len, WriteContext* ctx);
+  StorageStatus RPushInternal(std::string_view key, const std::vector<std::string>& elements,
+                              int64_t* new_len, WriteContext* ctx);
+  StorageStatus LPopInternal(std::string_view key, std::optional<std::string>* value,
+                             WriteContext* ctx);
+  StorageStatus SAddInternal(std::string_view key, const std::vector<std::string>& members,
+                             int64_t* added_count, WriteContext* ctx);
+  StorageStatus SRemInternal(std::string_view key, const std::vector<std::string>& members,
+                             int64_t* removed_count, WriteContext* ctx);
+  StorageStatus ZAddInternal(std::string_view key, const std::vector<ScoreMember>& members,
+                             int64_t* added_count, WriteContext* ctx);
+  StorageStatus ZRemInternal(std::string_view key, const std::vector<std::string>& members,
+                             int64_t* removed_count, WriteContext* ctx);
 };
+
+std::string EncodeReplicaPersistState(const ReplicaPersistState& state);
+bool DecodeReplicaPersistState(std::string_view raw, ReplicaPersistState* out);
+std::string GenerateReplId();
+std::string NormalizeDbPath(std::string path);
+void CleanupTransientDirsOnOpen(const std::string& db_path);
 
 }  // namespace kvstore::storage

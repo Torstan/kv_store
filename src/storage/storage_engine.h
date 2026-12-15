@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "storage/status.h"
+#include "storage/wal_op.h"
 
 namespace kvstore::storage {
 
@@ -18,6 +19,9 @@ struct StorageOptions {
   // Optional wall-clock source in milliseconds (primarily for deterministic TTL tests).
   // When empty, StorageEngine uses system_clock.
   std::function<uint64_t()> clock_ms;
+  // RocksDB WAL archive retention settings for incremental replication.
+  uint64_t wal_ttl_seconds{3600};
+  uint64_t wal_size_limit_mb{512};
 };
 
 struct SetOptions {
@@ -26,14 +30,48 @@ struct SetOptions {
   std::optional<int64_t> ttl_ms;
 };
 
-struct FieldValue {
-  std::string field;
-  std::string value;
+struct WalEntry {
+  uint64_t seq_start{0};
+  uint64_t seq_end{0};
+  WalOp op;
 };
 
-struct ScoreMember {
-  double score{0.0};
-  std::string member;
+struct ReplicaPersistState {
+  std::string master_repl_id;
+  uint64_t applied_master_seq{0};
+};
+
+struct CheckpointFile {
+  std::string relative_name;
+  uint64_t size_bytes{0};
+  uint32_t crc32{0};
+};
+
+struct CheckpointInfo {
+  std::string dir;
+  uint64_t exact_seq{0};
+  uint64_t max_version{0};
+  std::vector<CheckpointFile> files;
+};
+
+// Opaque forward iterator over RocksDB WAL batches decoded into logical WalOps.
+class WalStream {
+ public:
+  struct Impl;
+  explicit WalStream(std::unique_ptr<Impl> impl);
+  ~WalStream();
+  WalStream(const WalStream&) = delete;
+  WalStream& operator=(const WalStream&) = delete;
+
+  // Polls the next contiguous WAL batch.
+  // - has_entry == true: `out` is populated with the next WalEntry.
+  // - gap_detected == true: WAL continuity broke (purged/gapped); caller must fall back to full
+  //   sync.
+  // - both false with Ok(): caught up to the latest committed sequence number.
+  StorageStatus NextBatch(WalEntry* out, bool* has_entry, bool* gap_detected);
+
+ private:
+  std::unique_ptr<Impl> impl_;
 };
 
 // Deep facade owning RocksDB and Kvrocks-style data structure mappings.
@@ -97,7 +135,23 @@ class StorageEngine {
   StorageStatus ZRange(std::string_view key, int64_t start, int64_t stop,
                        std::vector<ScoreMember>* out);
 
+  // --- Replication & Maintenance ---
+  std::string ReplId() const;
+  StorageStatus ResetReplId(std::string* new_id = nullptr);
+  uint64_t LatestSequenceNumber() const;
+  StorageStatus GetReplicaState(ReplicaPersistState* out) const;
+  StorageStatus ApplyReplicatedOp(const WalOp& op, std::string_view master_repl_id,
+                                  uint64_t master_seq_end);
+  StorageStatus CreateCheckpoint(const std::string& checkpoint_dir, CheckpointInfo* out) const;
+  StorageStatus SwapFromCheckpoint(const std::string& staging_dir, std::string_view master_repl_id,
+                                   uint64_t expected_seq, uint64_t master_max_version);
+  StorageStatus OpenWalStream(uint64_t start_seq, std::unique_ptr<WalStream>* out,
+                              bool* gap_detected) const;
+  bool WaitForWriteAfter(uint64_t seq, uint32_t timeout_ms) const;
+  StorageStatus FlushAll();
+
  private:
+  friend class WalStream;
   struct Impl;
   explicit StorageEngine(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
