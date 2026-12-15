@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>kvstore_server 架构总图与模块详图</title>
+<style>
+  :root {
+    --bg: #f7f9fc;
+    --surface: #ffffff;
+    --surface-alt: #f0f4f9;
+    --border: #d5dfec;
+    --text: #162235;
+    --muted: #52627a;
+    --accent: #1d5fd6;
+    --accent-soft: #e8f0fe;
+    --green: #147d56;
+    --green-soft: #e6f6ef;
+    --amber: #b4690e;
+    --amber-soft: #fef4e6;
+    --purple: #6b3fd6;
+    --purple-soft: #f2edfe;
+    --red: #c23030;
+    --red-soft: #fdecec;
+    --shadow: 0 4px 16px rgba(22, 34, 53, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1623;
+      --surface: #172133;
+      --surface-alt: #1e2b42;
+      --border: #2c3e5e;
+      --text: #e8effa;
+      --muted: #9eb3d1;
+      --accent: #7ab0ff;
+      --accent-soft: #1a2d4d;
+      --green: #4bd09a;
+      --green-soft: #143329;
+      --amber: #f4b65c;
+      --amber-soft: #362814;
+      --purple: #b89aff;
+      --purple-soft: #271d45;
+      --red: #ff8585;
+      --red-soft: #3c1b1b;
+      --shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.55;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  @media (max-width: 900px) {
+    header { position: static; }
+  }
+  .brand h1 { margin: 0; font-size: 1.12rem; }
+  .brand p { margin: 2px 0 0; font-size: 0.85rem; color: var(--muted); }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  nav a {
+    text-decoration: none;
+    color: var(--text);
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    padding: 5px 11px;
+    border-radius: 8px;
+    font-size: 0.84rem;
+    font-weight: 500;
+  }
+  nav a:hover, nav a:focus-visible {
+    border-color: var(--accent);
+    color: var(--accent);
+    outline: none;
+  }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px 20px 64px; }
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 22px 24px;
+    margin-bottom: 24px;
+    box-shadow: var(--shadow);
+    scroll-margin-top: 156px;
+  }
+  h2 { margin: 0 0 8px; font-size: 1.2rem; }
+  .lead { margin: 0 0 16px; color: var(--muted); font-size: 0.94rem; }
+  .svg-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-alt);
+    padding: 12px;
+  }
+  svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+  .node-link { cursor: pointer; }
+  .node-link:hover rect, .node-link:focus-visible rect { stroke-width: 2.4; filter: brightness(1.04); }
+  .svg-label-bg { fill: var(--surface-alt); stroke: var(--border); stroke-width: 0.8; }
+  .svg-title { fill: var(--text); font-weight: 700; }
+  .svg-sub { fill: var(--muted); }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+  }
+  .card {
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 0.98rem; }
+  .card p, .card li { font-size: 0.88rem; color: var(--muted); margin: 4px 0; }
+  .card ul { margin: 6px 0 0 18px; padding: 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.84em;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--text);
+  }
+  .badge {
+    display: inline-block;
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .b-blue { background: var(--accent-soft); color: var(--accent); }
+  .b-green { background: var(--green-soft); color: var(--green); }
+  .b-amber { background: var(--amber-soft); color: var(--amber); }
+  .b-purple { background: var(--purple-soft); color: var(--purple); }
+  .b-red { background: var(--red-soft); color: var(--red); }
+  .links { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.85rem; }
+  .links a { color: var(--accent); text-decoration: none; }
+  .links a:hover { text-decoration: underline; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.88rem; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+  th { background: var(--surface-alt); }
+  .stepper { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .stepper button {
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.84rem;
+    font-weight: 500;
+  }
+  .stepper button[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .step-box {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    font-size: 0.9rem;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>kvstore_server 架构总图（v1 当前实现）</h1>
+    <p>面向 Redis 6.0 客户端的 C++17 持久化 KV 服务：libco 协程网络池 + Moodycamel 风格 MPSC 分片队列 + RocksDB Kvrocks 存储映射</p>
+  </div>
+  <nav aria-label="章节导航">
+    <a href="#overview">1. 分层总图</a>
+    <a href="#handshake">2. 双线程池与协程交接</a>
+    <a href="#queue">3. MPSC 分片队列</a>
+    <a href="#storage">4. Kvrocks 存储编码</a>
+    <a href="#lifecycle">5. 退出顺序与边界</a>
+  </nav>
+</header>
+
+<main>
+  <!-- 1. Layered Overview -->
+  <section id="overview">
+    <h2>1. 系统分层总图与主链路</h2>
+    <p class="lead">
+      <strong>一句话结论：</strong><code>kvstore_server</code> 接收 Redis RESP2 TCP 连接，由 <code>libco</code> I/O 线程池解析命令并按 <code>Fnv1a64(key) % M</code> 写入对应 <code>MpscBlockQueue</code>，再由 1:1 绑定的 RocksDB 工作线程以单写者顺序完成 Kvrocks 3-CF 持久化读写，最后通过完成队列与 wakeup pipe 唤醒协程回写响应。点击总图模块可跳转到对应详图。
+    </p>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1080 650" width="1080" height="650" role="img" aria-label="kvstore_server 分层架构总图">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--accent)"/>
+          </marker>
+          <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--green)"/>
+          </marker>
+          <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--amber)"/>
+          </marker>
+        </defs>
+
+        <!-- Layer bands (generous vertical spacing so inter-layer labels never collide with borders) -->
+        <rect x="16" y="14" width="1048" height="90" rx="10" fill="none" stroke="var(--muted)" stroke-dasharray="5 4"/>
+        <text x="28" y="34" font-size="12" font-weight="700" fill="var(--muted)">接入层 · 客户端与 Accept</text>
+
+        <rect x="16" y="144" width="1048" height="126" rx="10" fill="none" stroke="var(--accent)" stroke-dasharray="5 4"/>
+        <text x="28" y="164" font-size="12" font-weight="700" fill="var(--accent)">网络与协议层 · libco I/O 线程池 (N 个 IoWorker，不开启全局 syscall hook)</text>
+
+        <rect x="16" y="330" width="1048" height="114" rx="10" fill="none" stroke="var(--purple)" stroke-dasharray="5 4"/>
+        <text x="28" y="350" font-size="12" font-weight="700" fill="var(--purple)">调度与执行层 · MpscBlockQueue (M 条) + RocksDB 工作线程池 (M 个 Worker)</text>
+
+        <rect x="16" y="488" width="1048" height="144" rx="10" fill="none" stroke="var(--green)" stroke-dasharray="5 4"/>
+        <text x="28" y="508" font-size="12" font-weight="700" fill="var(--green)">存储与依赖层 · StorageEngine (Kvrocks 编码) + RocksDB (3 Column Families)</text>
+
+        <!-- Top Layer Nodes -->
+        <rect x="44" y="46" width="236" height="46" rx="8" fill="var(--surface)" stroke="var(--muted)" stroke-width="1.5"/>
+        <text x="162" y="66" text-anchor="middle" font-size="13" class="svg-title">Redis 客户端 / redis-cli</text>
+        <text x="162" y="83" text-anchor="middle" font-size="11" class="svg-sub">TCP + RESP2（支持 Pipeline）</text>
+
+        <a href="#handshake" class="node-link">
+          <rect x="368" y="46" width="286" height="46" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+          <text x="511" y="66" text-anchor="middle" font-size="13" class="svg-title">Accept 线程 (src/server/server.cpp)</text>
+          <text x="511" y="83" text-anchor="middle" font-size="11" class="svg-sub">libco FdWatcher · 轮询分发 client fd</text>
+        </a>
+
+        <a href="#lifecycle" class="node-link">
+          <rect x="742" y="46" width="292" height="46" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.5"/>
+          <text x="888" y="66" text-anchor="middle" font-size="13" class="svg-title">CLI 入口与信号控制 (src/main.cpp)</text>
+          <text x="888" y="83" text-anchor="middle" font-size="11" class="svg-sub">SIGINT/SIGTERM -> 嵌套式优雅停机</text>
+        </a>
+
+        <!-- IO Layer Nodes -->
+        <a href="#handshake" class="node-link">
+          <rect x="44" y="178" width="294" height="78" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
+          <text x="191" y="200" text-anchor="middle" font-size="13" class="svg-title">IoWorker 0 .. N-1 (src/server)</text>
+          <text x="191" y="218" text-anchor="middle" font-size="11" class="svg-sub">每连接独立协程 + FdWatcher + 复用 CoCond</text>
+          <text x="191" y="235" text-anchor="middle" font-size="11" class="svg-sub">持有 ProducerId = i · 完成队列 + Wakeup Pipe</text>
+        </a>
+
+        <rect x="378" y="178" width="280" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
+        <text x="518" y="200" text-anchor="middle" font-size="13" class="svg-title">RespParser / RespEncoder</text>
+        <text x="518" y="218" text-anchor="middle" font-size="11" class="svg-sub">src/protocol/resp.h/.cpp（零 I/O 纯协议层）</text>
+        <text x="518" y="235" text-anchor="middle" font-size="11" class="svg-sub">分片解析 / Inline / 二进制安全 / 长度上限</text>
+
+        <rect x="698" y="178" width="336" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
+        <text x="866" y="200" text-anchor="middle" font-size="13" class="svg-title">CommandDispatcher (src/command)</text>
+        <text x="866" y="218" text-anchor="middle" font-size="11" class="svg-sub">26 条 Redis 6.0 命令 · 路由分类与参数校验</text>
+        <text x="866" y="235" text-anchor="middle" font-size="11" fill="var(--green)">kLocal (PING) 直接回复 | kSingleKey | kMultiKey 扇出</text>
+
+        <!-- Runtime Layer Nodes -->
+        <a href="#queue" class="node-link">
+          <rect x="44" y="362" width="440" height="68" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.6"/>
+          <text x="264" y="384" text-anchor="middle" font-size="13" class="svg-title">MpscBlockQueue 0 .. M-1 (src/runtime/mpsc_block_queue.h)</text>
+          <text x="264" y="402" text-anchor="middle" font-size="11" class="svg-sub">Moodycamel 风格每生产者分块无锁队列 · 单消费者运行期立即回收 Block</text>
+          <text x="264" y="418" text-anchor="middle" font-size="11" class="svg-sub">无 2M 数量上限 · seq_cst Dekker 防丢唤醒</text>
+        </a>
+
+        <a href="#queue" class="node-link">
+          <rect x="540" y="362" width="494" height="68" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.6"/>
+          <text x="787" y="384" text-anchor="middle" font-size="13" class="svg-title">ShardExecutor Worker 0 .. M-1 (src/runtime/shard_executor.cpp)</text>
+          <text x="787" y="402" text-anchor="middle" font-size="11" class="svg-sub">线程与分片队列严格 1:1 · Fnv1a64(key) % M 决定归属</text>
+          <text x="787" y="418" text-anchor="middle" font-size="11" fill="var(--green)">单 Key 天然单写者串行化（零 key 互斥锁）</text>
+        </a>
+
+        <!-- Storage Layer Nodes -->
+        <a href="#storage" class="node-link">
+          <rect x="44" y="522" width="460" height="94" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.6"/>
+          <text x="274" y="544" text-anchor="middle" font-size="13" class="svg-title">StorageEngine 门面与 Kvrocks 编解码 (src/storage)</text>
+          <text x="274" y="562" text-anchor="middle" font-size="11" class="svg-sub">完全隐藏 RocksDB 头文件 · 单调 version 实现 O(1) DEL 与惰性 TTL</text>
+          <text x="274" y="579" text-anchor="middle" font-size="11" class="svg-sub">单命令单 WriteBatch 原子提交 · 保序 IEEE-754 double 编码</text>
+          <text x="274" y="598" text-anchor="middle" font-size="11" fill="var(--amber)">v1 延后：后台 CompactionFilter 清理孤儿旧版本 subkey (DECISIONS D003)</text>
+        </a>
+
+        <a href="#storage" class="node-link">
+          <rect x="548" y="522" width="486" height="94" rx="8" fill="var(--surface)" stroke="var(--green)" stroke-width="1.6"/>
+          <text x="791" y="544" text-anchor="middle" font-size="13" class="svg-title">RocksDB 实例 (third_party/rocksdb submodule)</text>
+          <rect x="564" y="556" width="142" height="46" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
+          <text x="635" y="575" text-anchor="middle" font-size="11" class="svg-title">metadata CF</text>
+          <text x="635" y="591" text-anchor="middle" font-size="10" class="svg-sub">Metadata + 内联 String</text>
+
+          <rect x="720" y="556" width="142" height="46" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
+          <text x="791" y="575" text-anchor="middle" font-size="11" class="svg-title">default CF</text>
+          <text x="791" y="591" text-anchor="middle" font-size="10" class="svg-sub">Hash/List/Set/ZSet 成员</text>
+
+          <rect x="876" y="556" width="142" height="46" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
+          <text x="947" y="575" text-anchor="middle" font-size="11" class="svg-title">zset_score CF</text>
+          <text x="947" y="591" text-anchor="middle" font-size="10" class="svg-sub">(score, member) 排序索引</text>
+        </a>
+
+        <!-- Arrows placed cleanly in dedicated vertical gaps between bands -->
+        <line x1="280" y1="69" x2="364" y2="69" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
+        <rect x="292" y="48" width="60" height="17" rx="4" class="svg-label-bg"/>
+        <text x="322" y="60" text-anchor="middle" font-size="10" fill="var(--accent)">TCP 连接</text>
+
+        <path d="M 480 92 L 480 124 L 191 124 L 191 174" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
+        <rect x="268" y="114" width="136" height="19" rx="4" class="svg-label-bg"/>
+        <text x="336" y="127" text-anchor="middle" font-size="10" font-weight="600" fill="var(--accent)">EnqueueClientFd(fd)</text>
+
+        <line x1="338" y1="217" x2="374" y2="217" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrow)"/>
+        <line x1="658" y1="217" x2="694" y2="217" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+        <!-- Downward enqueue path on left side (y=256..358) -->
+        <path d="M 140 256 L 140 358" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
+        <rect x="30" y="286" width="224" height="20" rx="4" class="svg-label-bg"/>
+        <text x="142" y="300" text-anchor="middle" font-size="10" font-weight="600" fill="var(--accent)">按 key hash 入队（单 key / 多 key 扇出）</text>
+
+        <!-- Return completion path cleanly separated on right-to-mid corridor (y=298 -> x=290 -> y=260) -->
+        <path d="M 787 362 L 787 298 L 296 298 L 296 260" fill="none" stroke="var(--amber)" stroke-width="1.9" stroke-dasharray="6 4" marker-end="url(#arrow-amber)"/>
+        <rect x="352" y="286" width="420" height="20" rx="4" class="svg-label-bg"/>
+        <text x="562" y="300" text-anchor="middle" font-size="10" font-weight="600" fill="var(--amber)">回写路径：PostCompletion(shard_id) -> 完成队列 + Wakeup Pipe -> CoCond::Signal()</text>
+
+        <line x1="484" y1="396" x2="536" y2="396" stroke="var(--purple)" stroke-width="2" marker-end="url(#arrow)"/>
+        <text x="510" y="388" text-anchor="middle" font-size="10" fill="var(--purple)">出队</text>
+
+        <!-- Storage write path cleanly routed in y=444..488 corridor -->
+        <path d="M 650 430 L 650 465 L 274 465 L 274 518" fill="none" stroke="var(--green)" stroke-width="2" marker-end="url(#arrow-green)"/>
+        <rect x="392" y="454" width="154" height="20" rx="4" class="svg-label-bg"/>
+        <text x="469" y="468" text-anchor="middle" font-size="10" font-weight="600" fill="var(--green)">同步读写 / 原子 WriteBatch</text>
+
+        <line x1="504" y1="569" x2="544" y2="569" stroke="var(--green)" stroke-width="2" marker-end="url(#arrow-green)"/>
+      </svg>
+    </div>
+
+    <div class="links">
+      <strong>源码与决策入口：</strong>
+      <a href="AGENTS.md">AGENTS.md</a>
+      <a href="DECISIONS.md">DECISIONS.md</a>
+      <a href="docs/v1-implementation-plan.md">docs/v1-implementation-plan.md</a>
+      <a href="src/main.cpp">src/main.cpp</a>
+      <a href="src/server/server.cpp">src/server/server.cpp</a>
+      <a href="src/storage/storage_engine.h">src/storage/storage_engine.h</a>
+    </div>
+  </section>
+
+  <!-- 2. Dual Thread Pool & Coroutine Handshake -->
+  <section id="handshake">
+    <h2>2. 双线程池与 libco 协程交接时序</h2>
+    <p class="lead">
+      <strong>使用者与场景：</strong>TCP 客户端在单个连接上发送单 key 命令或 pipeline / 多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）。由于 <code>libco</code> 的 <code>CoCond</code> 严格限制单线程内使用，跨线程完成通知通过 <code>IoWorker</code> 自有的完成队列与非阻塞 wakeup pipe 完成，避免在 RocksDB 线程上触碰协程调度器，也避免 I/O 线程被磁盘读写阻塞。
+    </p>
+    <div class="stepper" role="group" aria-label="请求步骤高亮">
+      <button type="button" data-step="0" aria-pressed="true">全部步骤</button>
+      <button type="button" data-step="1" aria-pressed="false">① 收包与解析</button>
+      <button type="button" data-step="2" aria-pressed="false">② 分片投递与挂起</button>
+      <button type="button" data-step="3" aria-pressed="false">③ RocksDB 执行与回传</button>
+      <button type="button" data-step="4" aria-pressed="false">④ 唤醒协程与刷写响应</button>
+    </div>
+    <div class="svg-wrap">
+      <svg id="seq-svg" viewBox="0 0 1040 385" width="1040" height="385" role="img" aria-label="双线程池与 libco 协程交互时序图">
+        <defs>
+          <marker id="seq-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--accent)"/>
+          </marker>
+          <marker id="seq-ret" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--green)"/>
+          </marker>
+        </defs>
+        <!-- Lifelines -->
+        <rect x="20" y="16" width="180" height="38" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/>
+        <text x="110" y="39" text-anchor="middle" font-size="12" class="svg-title">Connection 协程 (IO i)</text>
+        <line x1="110" y1="54" x2="110" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+
+        <rect x="270" y="16" width="190" height="38" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/>
+        <text x="365" y="39" text-anchor="middle" font-size="12" class="svg-title">Dispatcher 协程 (IO i)</text>
+        <line x1="365" y1="54" x2="365" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+
+        <rect x="530" y="16" width="190" height="38" rx="6" fill="var(--purple-soft)" stroke="var(--purple)"/>
+        <text x="625" y="39" text-anchor="middle" font-size="12" class="svg-title">MpscBlockQueue (Shard s)</text>
+        <line x1="625" y1="54" x2="625" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+
+        <rect x="790" y="16" width="220" height="38" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
+        <text x="900" y="39" text-anchor="middle" font-size="12" class="svg-title">RocksDB Worker s + Storage</text>
+        <line x1="900" y1="54" x2="900" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+
+        <!-- Step 1 -->
+        <g class="seq-step" data-s="1">
+          <rect x="40" y="74" width="140" height="38" rx="6" fill="var(--surface)" stroke="var(--accent)"/>
+          <text x="110" y="91" text-anchor="middle" font-size="11" class="svg-title">① read + FdWatcher</text>
+          <text x="110" y="105" text-anchor="middle" font-size="10" class="svg-sub">RespParser::TryPop()</text>
+        </g>
+
+        <!-- Step 2 -->
+        <g class="seq-step" data-s="2">
+          <line x1="110" y1="142" x2="620" y2="142" stroke="var(--accent)" stroke-width="2" marker-end="url(#seq-arr)"/>
+          <rect x="172" y="119" width="388" height="19" rx="4" class="svg-label-bg"/>
+          <text x="366" y="132" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">② Submit(producer=i, shard=Fnv1a64(key)%M, task + &amp;PendingRequest)</text>
+          <rect x="34" y="154" width="152" height="32" rx="6" fill="var(--amber-soft)" stroke="var(--amber)"/>
+          <text x="110" y="174" text-anchor="middle" font-size="11" font-weight="600" fill="var(--amber)">reply_cond.Timedwait(-1)</text>
+        </g>
+
+        <!-- Step 3 -->
+        <g class="seq-step" data-s="3">
+          <line x1="625" y1="204" x2="895" y2="204" stroke="var(--accent)" stroke-width="2" marker-end="url(#seq-arr)"/>
+          <rect x="692" y="182" width="144" height="18" rx="4" class="svg-label-bg"/>
+          <text x="764" y="195" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">③ WaitDequeue 取出任务</text>
+          <rect x="812" y="214" width="176" height="36" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
+          <text x="900" y="230" text-anchor="middle" font-size="11" class="svg-title">StorageEngine 同步读写</text>
+          <text x="900" y="243" text-anchor="middle" font-size="10" class="svg-sub">结果写入 stack reply 缓冲</text>
+          <line x1="900" y1="276" x2="370" y2="276" stroke="var(--green)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#seq-ret)"/>
+          <rect x="444" y="253" width="382" height="19" rx="4" class="svg-label-bg"/>
+          <text x="635" y="266" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">completions_.Enqueue(producer=s, &amp;req) + 合并写 wakeup_fds[1]</text>
+        </g>
+
+        <!-- Step 4 -->
+        <g class="seq-step" data-s="4">
+          <line x1="365" y1="312" x2="115" y2="312" stroke="var(--green)" stroke-width="2" marker-end="url(#seq-ret)"/>
+          <rect x="130" y="290" width="222" height="18" rx="4" class="svg-label-bg"/>
+          <text x="241" y="303" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">④ --req.remaining == 0 -> cond->Signal()</text>
+          <rect x="34" y="324" width="152" height="36" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
+          <text x="110" y="340" text-anchor="middle" font-size="11" class="svg-title">WriteAll + waitWrite</text>
+          <text x="110" y="353" text-anchor="middle" font-size="10" class="svg-sub">批量刷出 pipeline 响应</text>
+        </g>
+      </svg>
+    </div>
+    <div id="step-desc" class="step-box">
+      <strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code> 与输出缓冲可直接分配在协程栈上（零请求级堆分配）；多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）按分片分组后将 <code>remaining = 分片数</code>，最后一个分片回报时才触发 <code>Signal()</code>。
+    </div>
+  </section>
+
+  <!-- 3. MPSC Block Queue -->
+  <section id="queue">
+    <h2>3. Moodycamel 风格 MPSC 分片队列机制</h2>
+    <p class="lead">
+      参考 <code>/Users/ginobili/code/self/cpp_util/concurrent_queue/include/concurrent_queue/simple_concurrent_queue.h</code>，针对常驻多分片服务端实现于 <code>src/runtime/mpsc_block_queue.h</code>。同时用于两个方向：① <code>IoWorker -> RocksDB Shard</code>（生产者数 = <code>io_threads</code>）；② <code>RocksDB Shard -> IoWorker</code> 完成回报（生产者数 = <code>rocksdb_threads</code>）。
+    </p>
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1040 230" width="1040" height="230" role="img" aria-label="MpscBlockQueue 内部结构与块回收">
+        <defs>
+          <marker id="q-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--purple)"/>
+          </marker>
+        </defs>
+        <rect x="20" y="20" width="210" height="84" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.5"/>
+        <text x="125" y="42" text-anchor="middle" font-size="12" class="svg-title">ProducerSubQueue[0]</text>
+        <text x="125" y="60" text-anchor="middle" font-size="11" class="svg-sub">写端 cache line: tail_block/slot</text>
+        <text x="125" y="76" text-anchor="middle" font-size="11" class="svg-sub">读端 cache line: head_block/slot</text>
+        <text x="125" y="93" text-anchor="middle" font-size="10" fill="var(--green)">显式 producer_id = 0（无 thread_local）</text>
+
+        <rect x="20" y="124" width="210" height="84" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.5"/>
+        <text x="125" y="146" text-anchor="middle" font-size="12" class="svg-title">ProducerSubQueue[N-1]</text>
+        <text x="125" y="164" text-anchor="middle" font-size="11" class="svg-sub">各生产者独立写入，零写端竞争</text>
+        <text x="125" y="180" text-anchor="middle" font-size="11" class="svg-sub">同生产者严格 FIFO</text>
+        <text x="125" y="197" text-anchor="middle" font-size="10" fill="var(--green)">零 CAS 入队 / 零 CAS 出队</text>
+
+        <!-- Blocks chain -->
+        <rect x="280" y="34" width="160" height="56" rx="6" fill="var(--red-soft)" stroke="var(--red)" stroke-dasharray="4 3"/>
+        <text x="360" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="var(--red)">已耗尽 Block（立即 delete）</text>
+        <text x="360" y="74" text-anchor="middle" font-size="10" class="svg-sub">单消费者观察 next 后释放</text>
+
+        <rect x="480" y="34" width="170" height="56" rx="6" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.5"/>
+        <text x="565" y="56" text-anchor="middle" font-size="11" class="svg-title">head_block (64 slots)</text>
+        <text x="565" y="73" text-anchor="middle" font-size="10" class="svg-sub">committed[slot] seq_cst 读取</text>
+
+        <rect x="690" y="34" width="170" height="56" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+        <text x="775" y="56" text-anchor="middle" font-size="11" class="svg-title">tail_block (64 slots)</text>
+        <text x="775" y="73" text-anchor="middle" font-size="10" class="svg-sub">满 64 项分配新 Block 并发布</text>
+
+        <line x1="230" y1="62" x2="276" y2="62" stroke="var(--purple)" stroke-width="1.8" marker-end="url(#q-arr)"/>
+        <line x1="440" y1="62" x2="476" y2="62" stroke="var(--purple)" stroke-width="1.8" marker-end="url(#q-arr)"/>
+        <line x1="650" y1="62" x2="686" y2="62" stroke="var(--purple)" stroke-width="1.8" marker-end="url(#q-arr)"/>
+
+        <!-- Consumer box -->
+        <rect x="280" y="124" width="740" height="84" rx="8" fill="var(--surface)" stroke="var(--green)" stroke-width="1.5"/>
+        <text x="650" y="148" text-anchor="middle" font-size="12" class="svg-title">单消费者轮询与休眠唤醒（WaitDequeue）</text>
+        <text x="650" y="168" text-anchor="middle" font-size="11" class="svg-sub">1. 轮询所有 ProducerSubQueue[0..N-1]；快速自旋 64 次降低活跃延迟</text>
+        <text x="650" y="186" text-anchor="middle" font-size="11" class="svg-sub">2. 休眠前加锁置 consumer_sleeping_=true(seq_cst) 并复检队列；写端发布 committed(seq_cst) 后检查 sleeping 并 notify_one</text>
+      </svg>
+    </div>
+    <div class="links">
+      <a href="src/runtime/mpsc_block_queue.h">src/runtime/mpsc_block_queue.h</a>
+      <a href="src/runtime/shard_executor.cpp">src/runtime/shard_executor.cpp</a>
+      <a href="tests/test_mpsc_queue.cpp">tests/test_mpsc_queue.cpp</a>
+      <a href="DECISIONS.md#d002-dual-thread-pool-execution-with-per-key-moodycamel-style-mpsc-queues-and-libco-wakeup-pipes">DECISIONS.md#D002</a>
+    </div>
+  </section>
+
+  <!-- 4. Kvrocks Storage Mapping -->
+  <section id="storage">
+    <h2>4. Kvrocks 风格 RocksDB 存储映射与编码</h2>
+    <p class="lead">
+      <code>StorageEngine</code>（<code>src/storage/storage_engine.h</code>）通过 Pimpl 隐藏 RocksDB 与编码细节。所有写命令均在单个 <code>rocksdb::WriteBatch</code> 内原子提交；复合类型 <code>size == 0</code> 时自动删除 <code>metadata</code> CF 键。
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>Redis 类型</th>
+          <th>metadata CF（Key = user_key）</th>
+          <th>default CF（Key = [len:4B][key][ver:8B][subkey]）</th>
+          <th>zset_score CF</th>
+          <th>关键性能与语义不变量</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="badge b-blue">String</span></td>
+          <td><code>[type=1][expire_ms:8B][value]</code></td>
+          <td>无（单次 CF 读写）</td>
+          <td>无</td>
+          <td><code>SET</code> 可 O(1) 覆盖任意复合键；<code>INCRBY</code> 保留原 TTL；<code>MGET</code> 遇非 String 返回 <code>nil</code></td>
+        </tr>
+        <tr>
+          <td><span class="badge b-green">Hash</span></td>
+          <td><code>[type=2][expire_ms:8B][ver:8B][size:8B]</code></td>
+          <td><code>subkey = field</code> -> <code>value</code></td>
+          <td>无</td>
+          <td>单命令重复 field 取后者且只计一次新增；<code>DEL</code> 仅删 metadata 实现 O(1) 删除</td>
+        </tr>
+        <tr>
+          <td><span class="badge b-amber">List</span></td>
+          <td><code>[type=3][expire_ms:8B][ver:8B][size:8B][head:8B][tail:8B]</code></td>
+          <td><code>subkey = be64(index)</code> -> <code>element</code></td>
+          <td>无</td>
+          <td><code>head/tail</code> 初值 <code>1&lt;&lt;63</code>；<code>LPUSH</code> 递减 <code>head</code>，<code>LRANGE</code> 直接 Seek 连续范围</td>
+        </tr>
+        <tr>
+          <td><span class="badge b-purple">Set</span></td>
+          <td><code>[type=4][expire_ms:8B][ver:8B][size:8B]</code></td>
+          <td><code>subkey = member</code> -> <code>""</code></td>
+          <td>无</td>
+          <td>单命令重复成员去重；<code>SMEMBERS</code> 按 <code>[len][key][ver]</code> 前缀安全扫描</td>
+        </tr>
+        <tr>
+          <td><span class="badge b-red">ZSet</span></td>
+          <td><code>[type=5][expire_ms:8B][ver:8B][size:8B]</code></td>
+          <td><code>subkey = member</code> -> <code>be64(raw_double)</code></td>
+          <td><code>[len][key][ver][ord_double:8B][member] -> ""</code></td>
+          <td>保序 IEEE-754 double 编码使字节序等价 <code>(score 升序, member 字典序)</code>；更新分数原子删旧写新</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="links">
+      <a href="src/storage/encoding.h">src/storage/encoding.h</a>
+      <a href="src/storage/rocksdb_store.cpp">src/storage/rocksdb_store.cpp</a>
+      <a href="src/storage/type_zset.cpp">src/storage/type_zset.cpp</a>
+      <a href="DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata">DECISIONS.md#D001</a>
+    </div>
+  </section>
+
+  <!-- 5. Shutdown Lifecycle & Failure Boundaries -->
+  <section id="lifecycle">
+    <h2>5. 生命周期、优雅退出顺序与故障边界</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>严格嵌套的启动与退出顺序</h3>
+        <ul>
+          <li><strong>启动：</strong><code>StorageEngine::Open</code> → <code>ShardExecutor::Start</code> → <code>KvStoreServer::Start</code>（先建监听 socket，再启 <code>IoWorker</code> 线程，最后启 <code>Accept</code> 线程）。</li>
+          <li><strong>退出：</strong><code>Accept</code> 停机并 <code>join</code> → 通知所有 <code>IoWorker</code> 取消空闲 <code>FdWatcher</code>、等待在途 RocksDB 响应完成并 <code>join</code> → <code>ShardExecutor::Stop</code>（排空队列并 <code>join</code>）→ 销毁 CF handle 并关闭 RocksDB。</li>
+          <li><strong>保证：</strong><code>libco</code> 协程栈上分配的 <code>PendingRequest</code> 在 RocksDB 线程退出前绝不会悬空；线程退出前所有活跃协程均自然结束并被 <code>Reap()</code> 回收。</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>已知边界与 v2 演进点</h3>
+        <ul>
+          <li><strong>协议边界：</strong><code>RespParser</code> 限制单 bulk 上限（默认 64 MiB）与数组长度上限，遇到协议错误回复 <code>-ERR</code> 后断开连接，防止恶意包导致 OOM。</li>
+          <li><strong>并发边界：</strong>同 key 操作在单分片线程串行化；跨分片多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）保证各单 key 原子性与返回顺序，但不提供跨 key 事务隔离。</li>
+          <li><strong>空间回收（v2）：</strong><code>DEL</code>/过期后的旧版本 subkey 已被新版本号逻辑隔离，磁盘物理回收将在 v2 通过 RocksDB <code>CompactionFilter</code> 补齐（见 <code>DECISIONS.md#D003</code>）。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function() {
+  const buttons = document.querySelectorAll('.stepper button');
+  const groups = document.querySelectorAll('.seq-step');
+  const desc = document.getElementById('step-desc');
+  const texts = {
+    0: '<strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code> 与输出缓冲可直接分配在协程栈上（零请求级堆分配）；多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）按分片分组后将 <code>remaining = 分片数</code>，最后一个分片回报时才触发 <code>Signal()</code>。',
+    1: '<strong>① 收包与解析：</strong>Connection 协程使用非阻塞 <code>::read</code> 读取字节流；遇到 <code>EAGAIN</code> 时通过持久化 <code>co::FdWatcher::waitRead</code> 让出协程，不启用全局 syscall hook。<code>RespParser::TryPop</code> 一次性解析读缓冲中的多条 pipeline 命令。',
+    2: '<strong>② 分片投递与挂起：</strong><code>CommandDispatcher::Classify</code> 区分 <code>kLocal</code>、<code>kSingleKey</code> 和 <code>kMultiKey</code>。单 key 命令以 <code>producer_id = worker_id</code> 无锁入队到 <code>ShardForKey(key)</code>，随后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 挂起。',
+    3: '<strong>③ RocksDB 执行与回传：</strong>RocksDB Worker <code>s</code> 独占消费分片队列 <code>s</code>，顺序执行 <code>StorageEngine</code> 读写与原子 <code>WriteBatch</code>，完成后以 <code>producer_id = s</code> 将 <code>&amp;PendingRequest</code> 推入源 <code>IoWorker</code> 的完成队列，并经由原子合并标志向 wakeup pipe 写 1 字节。',
+    4: '<strong>④ 唤醒协程与刷写响应：</strong><code>IoWorker</code> 同线程上的 <code>DispatcherCoroutine</code> 从 wakeup pipe 醒来，排空完成队列，递减 <code>remaining</code> 至 0 时调用 <code>CoCond::Signal()</code> 恢复连接协程；连接协程将本批响应通过非阻塞 <code>WriteAll</code> + <code>waitWrite</code> 刷回客户端。'
+  };
+  buttons.forEach(btn => {
+    btn.addEventListener('click', () => {
+      const s = btn.dataset.step;
+      buttons.forEach(b => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+      groups.forEach(g => {
+        g.style.opacity = (s === '0' || g.dataset.s === s) ? '1' : '0.22';
+      });
+      desc.innerHTML = texts[s];
+    });
+  });
+})();
+</script>
+</body>
+</html>

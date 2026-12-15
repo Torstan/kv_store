@@ -1,0 +1,10 @@
+build/
+build-*/
+data/
+.DS_Store
+*.o
+*.a
+*.dylib
+*.so
+compile_commands.json
+.cache/
