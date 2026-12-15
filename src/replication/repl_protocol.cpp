@@ -328,7 +328,7 @@ bool RecvWalOpFrameBody(int fd, WalOpFrame* frame, const std::atomic<bool>& canc
       !storage::DecodeFixed32BE(std::string_view(hdr + 16, 4), &payload_len)) {
     return false;
   }
-  if (payload_len > kMaxWalOpPayloadBytes) return false;
+  if (seq_end < seq_start || payload_len > kMaxWalOpPayloadBytes) return false;
 
   std::string payload(payload_len, '\0');
   if (payload_len > 0 && !RecvExact(fd, payload.data(), payload_len, cancel)) return false;

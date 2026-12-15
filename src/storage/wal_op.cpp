@@ -1,5 +1,6 @@
 #include "storage/wal_op.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -218,7 +219,7 @@ bool DecodeWalOp(std::string_view bytes, WalOp* out) {
         std::string_view score_bytes;
         if (!ReadBytes(&view, 8, &score_bytes)) return false;
         ScoreMember sm;
-        if (!DecodeRawDouble(score_bytes, &sm.score)) return false;
+        if (!DecodeRawDouble(score_bytes, &sm.score) || std::isnan(sm.score)) return false;
         if (!ReadLenPrefixed(&view, &sm.member)) return false;
         parsed.score_members.push_back(std::move(sm));
       }

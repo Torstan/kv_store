@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "storage/encoding.h"
 #include "storage/storage_engine.h"
 #include "storage/wal_op.h"
 #include "test_util.h"
@@ -827,6 +828,24 @@ KV_TEST(BatchedWriteWalReplayAndWaitForWriteAfterDekkerWakeup) {
     waiter.join();
     EXPECT_TRUE(woke.load());
   }
+}
+
+KV_TEST(DecodeWalOpRejectsNaNScoreInZAdd) {
+  std::string raw;
+  raw.append("KVOP", 4);
+  raw.push_back(static_cast<char>(1));
+  raw.push_back(static_cast<char>(WalOpType::kZAdd));
+  kvstore::storage::EncodeFixed64BE(1000ULL, &raw);
+  kvstore::storage::EncodeFixed32BE(2U, &raw);
+  raw.append("zk");
+  kvstore::storage::EncodeFixed32BE(1U, &raw);
+  // IEEE-754 quiet NaN bit pattern.
+  kvstore::storage::EncodeFixed64BE(0x7FF8000000000000ULL, &raw);
+  kvstore::storage::EncodeFixed32BE(1U, &raw);
+  raw.append("m");
+
+  WalOp decoded;
+  EXPECT_FALSE(DecodeWalOp(raw, &decoded));
 }
 
 KV_TEST_MAIN()

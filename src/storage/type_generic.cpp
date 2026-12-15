@@ -120,17 +120,17 @@ StorageStatus StorageEngine::Expire(std::string_view key, int64_t ttl_seconds, b
     return impl_->DeleteInternal(key, updated, nullptr);
   }
 
-  const uint64_t now_ms = impl_->NowMs();
-  constexpr uint64_t kMaxDeltaSec = (std::numeric_limits<uint64_t>::max() - 1) / 1000ULL;
-  const uint64_t sec_u = static_cast<uint64_t>(ttl_seconds);
-  uint64_t expire_ms = std::numeric_limits<uint64_t>::max();
-  if (sec_u <= kMaxDeltaSec) {
-    const uint64_t delta_ms = sec_u * 1000ULL;
-    if (now_ms <= std::numeric_limits<uint64_t>::max() - delta_ms) {
-      expire_ms = now_ms + delta_ms;
-    }
+  constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+  if (ttl_seconds > kMaxInt64 / 1000) {
+    return StorageStatus::InvalidArgument("ERR invalid expire time in expire");
   }
-  return impl_->PExpireAtInternal(key, expire_ms, updated, nullptr);
+  const uint64_t now_ms = impl_->NowMs();
+  const uint64_t delta_ms = static_cast<uint64_t>(ttl_seconds) * 1000ULL;
+  if (now_ms >= static_cast<uint64_t>(kMaxInt64) ||
+      delta_ms > static_cast<uint64_t>(kMaxInt64) - now_ms) {
+    return StorageStatus::InvalidArgument("ERR invalid expire time in expire");
+  }
+  return impl_->PExpireAtInternal(key, now_ms + delta_ms, updated, nullptr);
 }
 
 StorageStatus StorageEngine::Ttl(std::string_view key, int64_t* ttl_seconds) {

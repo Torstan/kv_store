@@ -82,4 +82,8 @@ class VersionGenerator {
 // Incremental IEEE 802.3 CRC32 checksum (pass 0 for initial call).
 uint32_t Crc32(std::string_view data, uint32_t init = 0) noexcept;
 
+// Canonical Redis base-10 int64 parser (matches Redis string2ll: rejects "-0", leading zeros,
+// leading '+', whitespace, and out-of-range values).
+bool ParseCanonicalInt64(std::string_view s, int64_t* out) noexcept;
+
 }  // namespace kvstore::storage

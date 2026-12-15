@@ -2,7 +2,6 @@
 
 #include <cctype>
 #include <cerrno>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +9,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "storage/encoding.h"
 
 namespace kvstore::command {
 
@@ -105,16 +106,7 @@ CommandOp IdentifyCommandOp(std::string_view raw) {
   }
 }
 
-bool ParseInt64(std::string_view s, int64_t* out) {
-  if (s.empty() || !out) return false;
-  int64_t v = 0;
-  const char* begin = s.data();
-  const char* end = begin + s.size();
-  auto res = std::from_chars(begin, end, v);
-  if (res.ec != std::errc{} || res.ptr != end) return false;
-  *out = v;
-  return true;
-}
+bool ParseInt64(std::string_view s, int64_t* out) { return storage::ParseCanonicalInt64(s, out); }
 
 bool ParseScore(std::string_view s, double* out) {
   if (s.empty() || !out) return false;
@@ -137,7 +129,7 @@ bool ParseScore(std::string_view s, double* out) {
   errno = 0;
   double val = std::strtod(copy.c_str(), &endptr);
   if (endptr != copy.c_str() + copy.size() || std::isnan(val)) return false;
-  if (errno == ERANGE && std::isinf(val)) return false;
+  if (errno == ERANGE && (std::isinf(val) || val == 0.0)) return false;
   if (val == 0.0) val = 0.0;
   *out = val;
   return true;

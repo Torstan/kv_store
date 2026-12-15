@@ -101,7 +101,15 @@ make test-tsan
 # Run clang-format and clang-tidy checks
 make lint
 
+# Optional implementation-independent verification suites (D008)
+make spec-proof       # Single-file Lean 4.33.1 replication protocol proof (0 sorry, no Lake)
+make spec-genmc       # Docker GenMC RC11 & ARMv8 weak-memory check (IoWorker wakeup-pipe handshake)
+make spec-fuzz        # LLVM libFuzzer + ASan/UBSan black-box parser fuzzer (RespParser & WalOp)
+make spec-diff-redis  # Black-box RESP2 TCP differential test against Docker Redis (redis:7.0-alpine)
+
 # Smoke-test with redis-cli and redis-benchmark
 redis-cli -p 6379 PING
 redis-benchmark -p 6379 -t set,get,lpush,hset,sadd,zadd -n 20000 -c 32 -P 8
 ```
+
+`make spec-proof` requires `lean` (`spec/lean/lean-toolchain`); `make spec-fuzz` requires LLVM `clang++` with `-fsanitize=fuzzer` (override via `FUZZ_CXX=... FUZZ_TIME=20`); `make spec-genmc` and `make spec-diff-redis` require local Docker (`REDIS_DIFF_IMAGE=... REDIS_DIFF_STEPS=3000`).

@@ -211,4 +211,19 @@ KV_TEST(VersionGeneratorStrictlyMonotonic) {
   EXPECT_LT(later, skewed);
 }
 
+KV_TEST(CanonicalInt64RejectsNonCanonicalForms) {
+  int64_t out = 0;
+  ASSERT_TRUE(ParseCanonicalInt64("0", &out));
+  EXPECT_EQ(out, int64_t{0});
+  ASSERT_TRUE(ParseCanonicalInt64("9223372036854775807", &out));
+  EXPECT_EQ(out, std::numeric_limits<int64_t>::max());
+  ASSERT_TRUE(ParseCanonicalInt64("-9223372036854775808", &out));
+  EXPECT_EQ(out, std::numeric_limits<int64_t>::min());
+
+  for (std::string_view bad : {"", "-0", "00", "007", "-07", "+1", " 1", "1 ",
+                               "9223372036854775808", "-9223372036854775809"}) {
+    EXPECT_FALSE(ParseCanonicalInt64(bad, &out));
+  }
+}
+
 KV_TEST_MAIN()

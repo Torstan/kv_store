@@ -250,6 +250,24 @@ KV_TEST(DeepPipelineCrossShardParallelismAndSameKeyOrdering) {
     EXPECT_EQ(reply, expected[i]);
   }
 
+  // Regression: canonical base-10 integers & ZADD float zero-underflow vs subnormal.
+  EXPECT_EQ(cli.Command({"SET", "neg0_k", "-0"}), std::string("+OK\r\n"));
+  EXPECT_TRUE(cli.Command({"INCRBY", "neg0_k", "1"}).rfind("-ERR", 0) == 0);
+  EXPECT_EQ(cli.Command({"SET", "lead0_k", "007"}), std::string("+OK\r\n"));
+  EXPECT_TRUE(cli.Command({"INCRBY", "lead0_k", "1"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"INCRBY", "delta_k", "-0"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"SET", "ex_k", "v", "EX", "007"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"EXPIRE", "neg0_k", "-0"}).rfind("-ERR", 0) == 0);
+  EXPECT_EQ(cli.Command({"EXISTS", "neg0_k"}), std::string(":1\r\n"));
+  EXPECT_EQ(cli.Command({"RPUSH", "rng_l", "a", "b"}), std::string(":2\r\n"));
+  EXPECT_TRUE(cli.Command({"LRANGE", "rng_l", "-0", "1"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"ZADD", "zf_k", "1e-400", "u"}).rfind("-ERR", 0) == 0);
+  EXPECT_EQ(cli.Command({"ZADD", "zf_k", "1e-320", "s"}), std::string(":1\r\n"));
+  EXPECT_TRUE(cli.Command({"ZRANGE", "zf_k", "00", "1"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"EXPIRE", "neg0_k", "9223372036854775807"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"EXPIRE", "missing_k", "9223372036854775807"}).rfind("-ERR", 0) == 0);
+  EXPECT_TRUE(cli.Command({"SET", "px_k", "v", "PX", "9223372036854775807"}).rfind("-ERR", 0) == 0);
+
   cli.Close();
   server.Stop();
   executor.Stop();

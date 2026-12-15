@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -53,6 +54,15 @@ std::string EncodePsyncCommand(std::string_view repl_id, uint64_t next_seq,
   protocol::RespEncoder::AppendBulkString(&out, std::to_string(next_seq));
   protocol::RespEncoder::AppendBulkString(&out, std::to_string(listening_port));
   return out;
+}
+
+bool ParseStrictU64(std::string_view s, uint64_t* out) noexcept {
+  if (s.empty() || !out) return false;
+  uint64_t v = 0;
+  auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+  if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
+  *out = v;
+  return true;
 }
 
 std::vector<std::string> SplitSpaces(std::string_view s) {
@@ -517,15 +527,13 @@ struct ReplicationManager::Impl {
         active_master_id = parts[0];
         uint64_t ckpt_seq = 0;
         uint64_t max_ver = 0;
-        size_t file_count = 0;
-        try {
-          ckpt_seq = std::stoull(parts[1]);
-          max_ver = std::stoull(parts[2]);
-          file_count = static_cast<size_t>(std::stoull(parts[3]));
-        } catch (...) {
+        uint64_t raw_file_count = 0;
+        if (!ParseStrictU64(parts[1], &ckpt_seq) || !ParseStrictU64(parts[2], &max_ver) ||
+            !ParseStrictU64(parts[3], &raw_file_count)) {
           WaitBackoff(&backoff_ms);
           continue;
         }
+        const auto file_count = static_cast<size_t>(raw_file_count);
         link_state.store(static_cast<uint8_t>(SlaveLinkState::kSync), std::memory_order_release);
         sync_in_progress.store(true, std::memory_order_release);
         if (!ReceiveFullSync(fd, active_master_id, ckpt_seq, max_ver, file_count)) {

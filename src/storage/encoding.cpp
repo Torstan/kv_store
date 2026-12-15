@@ -1,5 +1,6 @@
 #include "storage/encoding.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstring>
 
@@ -289,6 +290,22 @@ uint32_t Crc32(std::string_view data, uint32_t init) noexcept {
     }
   }
   return ~crc;
+}
+
+bool ParseCanonicalInt64(std::string_view s, int64_t* out) noexcept {
+  if (s.empty() || !out) return false;
+  if (s[0] == '-') {
+    if (s.size() < 2 || s[1] == '0') return false;
+  } else if (s.size() > 1 && s[0] == '0') {
+    return false;
+  }
+  int64_t v = 0;
+  const char* begin = s.data();
+  const char* end = begin + s.size();
+  auto res = std::from_chars(begin, end, v);
+  if (res.ec != std::errc{} || res.ptr != end) return false;
+  *out = v;
+  return true;
 }
 
 }  // namespace kvstore::storage

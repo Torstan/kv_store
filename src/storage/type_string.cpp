@@ -1,4 +1,3 @@
-#include <charconv>
 #include <limits>
 #include <shared_mutex>
 #include <string>
@@ -9,21 +8,6 @@
 #include "storage/storage_engine.h"
 
 namespace kvstore::storage {
-
-namespace {
-
-bool ParseStrictInt64(std::string_view s, int64_t* out) {
-  if (s.empty() || !out) return false;
-  int64_t v = 0;
-  const char* begin = s.data();
-  const char* end = begin + s.size();
-  auto res = std::from_chars(begin, end, v);
-  if (res.ec != std::errc{} || res.ptr != end) return false;
-  *out = v;
-  return true;
-}
-
-}  // namespace
 
 StorageStatus StorageEngine::Impl::SetWithExpireAtInternal(std::string_view key,
                                                            std::string_view value,
@@ -54,7 +38,7 @@ StorageStatus StorageEngine::Impl::IncrByInternal(std::string_view key, int64_t 
     if (!DecodeStringValue(raw, &expire_ms, &payload)) {
       return StorageStatus::IoError("corrupted string record");
     }
-    if (!ParseStrictInt64(payload, &current)) {
+    if (!ParseCanonicalInt64(payload, &current)) {
       return StorageStatus::InvalidArgument("ERR value is not an integer or out of range");
     }
   } else if (!s.is_not_found()) {
@@ -180,14 +164,13 @@ StorageStatus StorageEngine::Set(std::string_view key, std::string_view value,
   auto lk = impl_->db_mu.LockShared();
   uint64_t expire_ms = 0;
   if (opts.ttl_ms.has_value()) {
-    if (*opts.ttl_ms <= 0) {
+    constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    const uint64_t now_ms = impl_->NowMs();
+    if (*opts.ttl_ms <= 0 || now_ms >= kMaxExpireMs ||
+        static_cast<uint64_t>(*opts.ttl_ms) > kMaxExpireMs - now_ms) {
       return StorageStatus::InvalidArgument("ERR invalid expire time in set");
     }
-    const uint64_t now_ms = impl_->NowMs();
-    const uint64_t delta = static_cast<uint64_t>(*opts.ttl_ms);
-    expire_ms = (now_ms <= std::numeric_limits<uint64_t>::max() - delta)
-                    ? (now_ms + delta)
-                    : std::numeric_limits<uint64_t>::max();
+    expire_ms = now_ms + static_cast<uint64_t>(*opts.ttl_ms);
   }
   return impl_->SetWithExpireAtInternal(key, value, expire_ms, nullptr);
 }
@@ -201,6 +184,7 @@ void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
 
   auto lk = impl_->db_mu.LockShared();
   const uint64_t now_ms = impl_->NowMs();
+  constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
   rocksdb::WriteBatch batch;
   std::string encoded;
@@ -213,14 +197,12 @@ void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
     const auto& item = items[i];
     uint64_t expire_ms = 0;
     if (item.opts.ttl_ms.has_value()) {
-      if (*item.opts.ttl_ms <= 0) {
+      if (*item.opts.ttl_ms <= 0 || now_ms >= kMaxExpireMs ||
+          static_cast<uint64_t>(*item.opts.ttl_ms) > kMaxExpireMs - now_ms) {
         (*statuses)[i] = StorageStatus::InvalidArgument("ERR invalid expire time in set");
         continue;
       }
-      const uint64_t delta = static_cast<uint64_t>(*item.opts.ttl_ms);
-      expire_ms = (now_ms <= std::numeric_limits<uint64_t>::max() - delta)
-                      ? (now_ms + delta)
-                      : std::numeric_limits<uint64_t>::max();
+      expire_ms = now_ms + static_cast<uint64_t>(*item.opts.ttl_ms);
     }
     encoded.clear();
     EncodeStringValue(expire_ms, item.value, &encoded);

@@ -311,6 +311,10 @@ class IoWorker {
     for (;;) {
       DrainPipe(wakeup_fds_[0]);
       wakeup_pending_.store(false, std::memory_order_seq_cst);
+      // Pair with MpscBlockQueue::Enqueue's seq_cst commit store + Wake()'s seq_cst exchange:
+      // completions_.TryDequeue() uses acquire loads, so an explicit seq_cst fence is required
+      // under C++17/RC11 to prevent StoreLoad reordering and lost wakeups.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       DrainIncomingAndCompletions();
 
       if (stopping_.load(std::memory_order_acquire) && live_conns_.empty()) {

@@ -177,4 +177,46 @@ KV_TEST(AppendBulkStringUsesGeometricGrowthNotQuadratic) {
   EXPECT_LT(reallocs, size_t{64});
 }
 
+KV_TEST(ChunkInvarianceAtInlineLimitBoundary) {
+  RespLimits limits;
+  limits.max_inline_bytes = 4;
+
+  // 4-byte inline payload + CRLF split right between '\r' and '\n' must succeed identically.
+  {
+    RespParser chunked(limits);
+    RespParser whole(limits);
+    const std::string wire = "PING\r\n";
+    whole.Feed(wire);
+    CommandArgs whole_cmd;
+    ASSERT_TRUE(whole.TryPop(&whole_cmd) == ParseStatus::kOk);
+
+    CommandArgs chunk_cmd;
+    for (size_t i = 0; i < wire.size() - 1; ++i) {
+      chunked.Feed(std::string_view(wire.data() + i, 1));
+      EXPECT_EQ(chunked.TryPop(&chunk_cmd), ParseStatus::kIncomplete);
+    }
+    chunked.Feed(std::string_view(wire.data() + wire.size() - 1, 1));
+    ASSERT_TRUE(chunked.TryPop(&chunk_cmd) == ParseStatus::kOk);
+    EXPECT_EQ(chunk_cmd.args, whole_cmd.args);
+  }
+
+  // Over-limit multibulk/bulk header lines must fail identically whether fed whole or byte-by-byte.
+  for (const std::string& bad : {std::string("*00001\r\n$1\r\na\r\n"),
+                                 std::string("*1\r\n$00001\r\na\r\n"), std::string("ABCDE\r\n")}) {
+    RespParser whole(limits);
+    whole.Feed(bad);
+    CommandArgs cmd;
+    EXPECT_EQ(whole.TryPop(&cmd), ParseStatus::kProtocolError);
+
+    RespParser chunked(limits);
+    ParseStatus st = ParseStatus::kIncomplete;
+    for (char c : bad) {
+      chunked.Feed(std::string_view(&c, 1));
+      st = chunked.TryPop(&cmd);
+      if (st != ParseStatus::kIncomplete) break;
+    }
+    EXPECT_EQ(st, ParseStatus::kProtocolError);
+  }
+}
+
 KV_TEST_MAIN()

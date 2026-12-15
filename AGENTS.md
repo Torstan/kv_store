@@ -66,3 +66,4 @@ Async Master-Slave Replication Path (D005):
 - Standalone Redis 6.0 Tcl compatibility suite: `make test-redis` (or `bash tests/redis/run_unit_tests.sh <host> <port>`)
 - Sanitizer suites: `make test-asan`, `make test-ubsan`, `make test-tsan`
 - Format & static analysis: `make lint`
+- Optional formal & black-box verification suites (D008): `make spec-proof` (Lean 4.33.1), `make spec-genmc` (Docker GenMC RC11/ARMv8), `make spec-fuzz` (LLVM libFuzzer + ASan/UBSan), `make spec-diff-redis` (black-box RESP2 differential vs Docker Redis)

@@ -27,6 +27,17 @@ bool FindCrlf(std::string_view buf, size_t pos, size_t* crlf_pos) {
   return true;
 }
 
+// A line of length <= limit bytes without CRLF yet may hold at most `limit` bytes, or `limit + 1`
+// bytes if the final buffered byte is '\r' (awaiting '\n' in the next TCP chunk).
+bool ExceedsPendingLineLimit(std::string_view view, size_t pos, size_t limit) noexcept {
+  const size_t avail = view.size() - pos;
+  const bool trailing_cr = (!view.empty() && view.back() == '\r');
+  if (trailing_cr && limit < std::numeric_limits<size_t>::max()) {
+    return avail > limit + 1;
+  }
+  return avail > limit;
+}
+
 }  // namespace
 
 RespParser::RespParser(RespLimits limits) : limits_(limits) {}
@@ -68,11 +79,15 @@ ParseStatus RespParser::TryPop(CommandArgs* out, std::string* error_msg) {
       // Multibulk RESP2 command frame: *<count>\r\n$<len>\r\n<bytes>\r\n...
       size_t line_end = 0;
       if (!FindCrlf(view, pos + 1, &line_end)) {
-        if (view.size() - pos > limits_.max_inline_bytes) {
+        if (ExceedsPendingLineLimit(view, pos, limits_.max_inline_bytes)) {
           if (error_msg) *error_msg = "Protocol error: too big multibulk header line";
           return ParseStatus::kProtocolError;
         }
         return ParseStatus::kIncomplete;
+      }
+      if (line_end - pos > limits_.max_inline_bytes) {
+        if (error_msg) *error_msg = "Protocol error: too big multibulk header line";
+        return ParseStatus::kProtocolError;
       }
 
       int64_t array_len = 0;
@@ -102,11 +117,15 @@ ParseStatus RespParser::TryPop(CommandArgs* out, std::string* error_msg) {
 
         size_t bulk_line_end = 0;
         if (!FindCrlf(view, pos + 1, &bulk_line_end)) {
-          if (view.size() - pos > limits_.max_inline_bytes) {
+          if (ExceedsPendingLineLimit(view, pos, limits_.max_inline_bytes)) {
             if (error_msg) *error_msg = "Protocol error: too big bulk length line";
             return ParseStatus::kProtocolError;
           }
           return ParseStatus::kIncomplete;
+        }
+        if (bulk_line_end - pos > limits_.max_inline_bytes) {
+          if (error_msg) *error_msg = "Protocol error: too big bulk length line";
+          return ParseStatus::kProtocolError;
         }
 
         int64_t bulk_len = 0;
@@ -122,7 +141,8 @@ ParseStatus RespParser::TryPop(CommandArgs* out, std::string* error_msg) {
 
         const size_t data_start = bulk_line_end + 2;
         const size_t bulk_sz = static_cast<size_t>(bulk_len);
-        if (view.size() - data_start < bulk_sz + 2) {
+        const size_t remaining = view.size() - data_start;
+        if (remaining < 2 || remaining - 2 < bulk_sz) {
           return ParseStatus::kIncomplete;
         }
         if (view[data_start + bulk_sz] != '\r' || view[data_start + bulk_sz + 1] != '\n') {
@@ -148,7 +168,7 @@ ParseStatus RespParser::TryPop(CommandArgs* out, std::string* error_msg) {
     // Inline command (e.g. "PING\r\n" or "SET k v\r\n").
     size_t line_end = 0;
     if (!FindCrlf(view, pos, &line_end)) {
-      if (view.size() - pos > limits_.max_inline_bytes) {
+      if (ExceedsPendingLineLimit(view, pos, limits_.max_inline_bytes)) {
         if (error_msg) *error_msg = "Protocol error: too big inline request";
         return ParseStatus::kProtocolError;
       }

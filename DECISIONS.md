@@ -129,3 +129,26 @@ This file records significant architectural decisions and deliberate deferrals f
   - Disabling WAL or `PutLogData` on standalone masters: would improve write throughput artificially, but breaks D001 persistence and D005 incremental replication guarantees.
 - **Reversal Cost**: Low to Medium (confined to internal implementation of `src/storage/`, `src/command/`, `src/server/`, and `src/runtime/`; external protocols, CLI flags, and on-disk formats are unchanged).
 - **Revisit Conditions**: If single-connection `d=1` non-pipelined throughput becomes the primary bottleneck (would require revisiting D002's dual-pool boundary) or if `ZSET`/`LIST` deep-pipeline write workloads also warrant dedicated in-shard batch APIs.
+
+---
+
+## D008: Lean Implementation-Independent Verification Targets (Lean 4, GenMC, libFuzzer, Real-Redis Differential)
+
+- **Date**: 2026-12-15
+- **Status**: Accepted
+- **Context / Boundary**: `spec/lean/`, `tests/formal/`, and `Makefile` (zero `CMakeLists.txt` or `src/` intrusion). After initially evaluating a broader 3.8k-line suite, pruned all zero-finding extra harnesses (duplicate GenMC models, RocksDB reference-model fuzzer, extra chaos scripts) to retain only the single-file Lean 4 replication protocol proof plus the three minimal black-box targets that actually exposed real production defects, while keeping default `make test` fast and dependency-free.
+- **Choice**:
+  - **Single-File Lean 4 Replication Protocol Proof (`make spec-proof`, [spec/lean/ReplSpec.lean](spec/lean/ReplSpec.lean))**: Formalizes D005's external observable contract (Checkpoint full sync, contiguous WAL streaming, `ArchivedWalTrimmer` WAL eviction, crash-restart idempotence, `-READONLY` write gating, and `REPLICAOF NO ONE` promotion + version-floor collision freedom) with zero `sorry` and standard core axioms only; no Lake project.
+  - **Weak-Memory Model Checking (`make spec-genmc`, [tests/formal/genmc_ioworker_wakeup_test.c](tests/formal/genmc_ioworker_wakeup_test.c))**: Exhaustively verifies `IoWorker::DispatcherCoroutine`'s coalesced wakeup-pipe + `MpscBlockQueue` handshake under RC11 and ARMv8 via Docker `genmc/genmc` (with `-DMUTATE_MISSING_FENCE` negative check confirming lost wakeups are caught when the `seq_cst` fence is removed).
+  - **Zero-RocksDB Parser Fuzzer (`make spec-fuzz`, [tests/formal/fuzz_protocol_parsers.cpp](tests/formal/fuzz_protocol_parsers.cpp))**: Compiles directly with LLVM `libFuzzer + ASan + UBSan` across `RespParser` chunk-size invariance & round-trip and magic-guided `DecodeWalOp` across all 14 `WalOpType`s (>1M runs in ~20s, zero RocksDB build required).
+  - **Real-Redis Black-Box Differential Testing (`make spec-diff-redis`, [tests/formal/diff_redis.py](tests/formal/diff_redis.py))**: Compares `kvstore_server` against official Docker Redis (`redis:7.0-alpine`) purely over RESP2 TCP across all 26 documented Redis 6.0 commands, parser edge probes, 200-entry collections, deep TCP pipelines, and 3,000+ stateful randomized commands.
+- **Observed Defect Discovery (7 Production Bugs Found & Fixed)**:
+  1. `spec-diff-redis`: non-canonical integers (`"-0"`, `"00"`, `"007"`) accepted across `INCRBY`/`SET EX`/`EXPIRE`/`LRANGE`/`ZRANGE` -> consolidated into `ParseCanonicalInt64`.
+  2. `spec-diff-redis`: `ZADD` accepted `1e-400` zero-underflow (`errno == ERANGE && val == 0.0`) -> rejected in `ParseScore`.
+  3. `spec-fuzz`: `RespParser` off-by-one `max_inline_bytes` rejection when `\r\n` splits across TCP chunks, plus missing `max_inline_bytes` enforcement on unfragmented `*`/`$` header lines -> fixed with `ExceedsPendingLineLimit` and consistent checks.
+  4. `spec-genmc` (RC11): `IoWorker::DispatcherCoroutine()` lacked `std::atomic_thread_fence(std::memory_order_seq_cst)` between `wakeup_pending_.store(false, seq_cst)` and `completions_.TryDequeue()` (`acquire`), allowing RC11 StoreLoad lost wakeups (50ms stall) -> added explicit `seq_cst` fence in `src/server/server.cpp`.
+  5. `spec-fuzz`: `DecodeWalOp` accepted `NaN` double scores inside `WalOpType::kZAdd` -> rejected in `src/storage/wal_op.cpp`.
+  6. `spec-diff-redis` / TTL oracle: `EXPIRE` and `SET PX` silently saturated `int64_t` millisecond overflow (`INT64_MAX`) to `UINT64_MAX` instead of rejecting with `ERR invalid expire time` -> fixed in `type_generic.cpp` and `type_string.cpp`.
+  7. Adversarial replication protocol audit: `+FULLRESYNC` parsed via `std::stoull` silently accepted negative (`"-1"`) and trailing-junk (`"10abc"`) numbers, and `RecvWalOpFrameBody` accepted inverted `seq_end < seq_start` -> fixed with strict unsigned `ParseStrictU64` (`std::from_chars`) and `seq_end < seq_start` guard.
+- **Reversal Cost**: Low (`spec/lean/`, `tests/formal/`, and the 4 optional `Makefile` targets are completely decoupled from `src/` and `CMakeLists.txt`).
+- **Revisit Conditions**: Whenever new lock-free handshakes, wire parsers, or Redis command families are added.
