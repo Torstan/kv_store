@@ -2,12 +2,14 @@
 
 This file records significant architectural decisions and deliberate deferrals for `kvstore_server`.
 
+> **Status Convention**: Decision status (`Accepted`, `Deferred`, `Partially Superseded`, `Superseded`) records architectural adoption and is separate from implementation completeness or verification status. Original rationales and heading anchors are preserved; later scope changes are recorded via dated revision notes and bidirectional links.
+
 ---
 
 ## D001: Kvrocks-Style Three-Column-Family RocksDB Layout and Versioned Metadata
 
 - **Date**: 2026-12-14
-- **Status**: Accepted
+- **Status**: Accepted (extended by [D005](#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync) and [D006](#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding))
 - **Context / Boundary**: `src/storage/` owns the persistent mapping of Redis data structures (`String`, `Hash`, `List`, `Set`, `ZSet`) onto RocksDB. Deleting or expiring large compound keys must not block worker threads with O(N) subkey scans, and `ZRANGE` must serve score-ordered slices in O(log N + K) without scanning all members.
 - **Choice**:
   - Use three Column Families inside one RocksDB instance: `metadata`, `default` (subkeys), and `zset_score`.
@@ -21,6 +23,8 @@ This file records significant architectural decisions and deliberate deferrals f
   - Unversioned subkeys with synchronous O(N) deletion: simpler encoding, but causes severe tail-latency spikes on `DEL` or key overwrite.
 - **Reversal Cost**: High once persistent data directories exist on disk (on-disk format change).
 - **Revisit Conditions**: When adding namespaces/databases (`SELECT`), multi-key transactions, or custom RocksDB comparators/compaction filters.
+- **Revisions**:
+  - **2026-12-25**: Cross-referenced subsequent extensions — [D005](#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync) added a 4th `replication` CF and `atomic_flush = true` while preserving D001's three data CFs and binary encodings; [D006](#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding) added shared LRU block cache tuning, `iterate_upper_bound` prefix scans, and compact `KVOS` WAL markers.
 
 ---
 
@@ -41,13 +45,15 @@ This file records significant architectural decisions and deliberate deferrals f
   - Reusing `SimpleConcurrentQueue` verbatim: incompatible with multi-shard submission from one thread (`thread_local` slot exhaustion) and unbounded server lifetime (2M cap / no runtime block reclamation).
 - **Reversal Cost**: Medium (confined to `src/runtime/` and `src/server/`; `src/storage/`, `src/protocol/`, and `src/command/` are unaffected).
 - **Revisit Conditions**: If hot-key skew saturates a single RocksDB shard thread or if cross-key atomic commands (`RENAME`, `MSET` atomicity, `MULTI`/`EXEC`) are added.
+- **Revisions**:
+  - **2026-12-25**: Cross-referenced subsequent extensions — [D005](#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync) added a dedicated replica applier producer slot (`io_threads`) on `ShardExecutor`; [D007](#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis) added connection pipeline batch scatter-gather (up to 256 commands, 8-byte SBO tasks) and `MpscBlockQueue` hot-path tuning; [D008](#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential) verified and hardened the `IoWorker` wakeup-pipe RC11 `seq_cst` Dekker fence.
 
 ---
 
 ## D003: Deferred Background Compaction GC and Scoped v1 Command Surface
 
 - **Date**: 2026-12-14
-- **Status**: Deferred (v1 scope boundary)
+- **Status**: Deferred (background CompactionFilter GC) / Partially Superseded (command surface expanded by [D005](#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync))
 - **Context / Boundary**: Versioned metadata leaves orphaned subkeys in `default` and `zset_score` CFs after O(1) `DEL`, key overwrite, or passive TTL expiration until cleaned up during RocksDB compaction.
 - **Choice**:
   - Implement 26 core Redis 6.0 commands in v1 (`PING`, `DEL`, `EXISTS`, `TYPE`, `EXPIRE`, `TTL`, plus 4 commands each for String, Hash, List, Set, ZSet).
@@ -55,6 +61,8 @@ This file records significant architectural decisions and deliberate deferrals f
 - **Rationale**: Keeps v1 focused on the core architecture, clean module boundaries, and full data-structure correctness without introducing RocksDB compaction-time metadata lookups and snapshot-safety hazards prematurely.
 - **Temporary Approach**: Orphaned subkeys remain invisible to all commands (filtered by `version` prefix) and occupy disk space until a future compaction filter is enabled.
 - **Revisit Conditions**: Before production deployment under high key-churn or heavy TTL workloads where space amplification from orphaned subkeys becomes material.
+- **Revisions**:
+  - **2026-12-25**: Clarified partial supersession — [D005](#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync) added 4 replication/control commands (`REPLICAOF`/`SLAVEOF`, `INFO`, `ROLE`, internal `PSYNC`). The 26 core data-command scope and the deferral of background `CompactionFilter` GC remain active.
 
 ---
 
@@ -70,6 +78,8 @@ This file records significant architectural decisions and deliberate deferrals f
 - **Rationale**: Guarantees exact RocksDB source version control without relying on system Homebrew packages, avoids duplicating or mutating `libco`, and isolates third-party compiler warnings from project lint/build gates.
 - **Reversal Cost**: Low (build-system-only change in `CMakeLists.txt`).
 - **Revisit Conditions**: If deploying in CI environments without local `/Users/ginobili/code/self/libco` (convert `libco` to a submodule or FetchContent dependency).
+- **Revisions**:
+  - **2026-12-25**: Clarified repository tracking — `third_party/rocksdb` is committed directly as a vendored RocksDB v11.12 source tree (no `.gitmodules`); `LIBCO_DIR` remains an external local path.
 
 ---
 
@@ -90,6 +100,8 @@ This file records significant architectural decisions and deliberate deferrals f
   - Snapshot iterator KV scanning for full sync: avoids DB directory swap, but incurs higher CPU/write amplification on large datasets and prolongs snapshot compaction pinning.
 - **Reversal Cost**: Medium (confined to `src/replication/` and `src/storage/` replication hooks; existing 3-CF data layout from D001 is preserved).
 - **Revisit Conditions**: If cascading replication (slave-of-slave), semi-synchronous `WAIT` durability, or Raft/Sentinel automatic failover is added in a future milestone.
+- **Revisions**:
+  - **2026-12-25**: Cross-referenced subsequent updates — [D006](#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding) added compact 13-byte `KVOS` WAL records for `SET` (retaining `KVOP` v1 compatibility) and post-flush `ArchivedWalTrimmer`; [D007](#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis) replaced the single `db_mu` with 64-stripe `StripedSharedMutex` (all stripes acquired exclusively during `SwapFromCheckpoint`) and waiter-counted `NotifyWriteCommitted`; [D008](#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential) formalized D005's observable contract in `spec/lean/ReplSpec.lean` and hardened `+FULLRESYNC` / `WalOp` validation.
 
 ---
 
@@ -150,5 +162,9 @@ This file records significant architectural decisions and deliberate deferrals f
   5. `spec-fuzz`: `DecodeWalOp` accepted `NaN` double scores inside `WalOpType::kZAdd` -> rejected in `src/storage/wal_op.cpp`.
   6. `spec-diff-redis` / TTL oracle: `EXPIRE` and `SET PX` silently saturated `int64_t` millisecond overflow (`INT64_MAX`) to `UINT64_MAX` instead of rejecting with `ERR invalid expire time` -> fixed in `type_generic.cpp` and `type_string.cpp`.
   7. Adversarial replication protocol audit: `+FULLRESYNC` parsed via `std::stoull` silently accepted negative (`"-1"`) and trailing-junk (`"10abc"`) numbers, and `RecvWalOpFrameBody` accepted inverted `seq_end < seq_start` -> fixed with strict unsigned `ParseStrictU64` (`std::from_chars`) and `seq_end < seq_start` guard.
+- **Rationale**: Maximizes bug-finding yield per line of verification code by combining formal protocol invariant proofs (Lean 4), exhaustive weak-memory exploration (GenMC), coverage-guided parser fuzzing (libFuzzer), and a real external oracle (Docker Redis), while avoiding heavy build/runtime coupling in default `make test`.
+- **Alternatives Considered**:
+  - Keeping the full initial 3.8k-line formal/fuzz suite (duplicate GenMC models, RocksDB reference-model fuzzer, extra chaos scripts): added maintenance overhead and build latency without finding additional defects beyond the retained four targets.
+  - Relying solely on in-repo C++ unit/E2E tests: shares implementation assumptions and misses weak-memory interleavings, parser fuzzing edge cases, and subtle Redis 6.0 semantic discrepancies.
 - **Reversal Cost**: Low (`spec/lean/`, `tests/formal/`, and the 4 optional `Makefile` targets are completely decoupled from `src/` and `CMakeLists.txt`).
 - **Revisit Conditions**: Whenever new lock-free handshakes, wire parsers, or Redis command families are added.

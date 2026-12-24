@@ -11,7 +11,7 @@ See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](arch
   - `libco` I/O worker pool (`--io-threads`) handles client TCP connections using per-connection coroutines and persistent `co::FdWatcher`.
   - Dedicated RocksDB worker pool (`--rocksdb-threads`) paired 1:1 with lock-free Moodycamel-style per-producer block MPSC queues (`MpscBlockQueue`).
   - Deterministic key-hash routing (`Fnv1a64(key) % rocksdb_threads`) serializes per-key operations with zero key-level mutexes; multi-key commands (`MGET`, `DEL`, `EXISTS`) scatter-gather by shard.
-- **Asynchronous Master-Slave Replication** ([DECISIONS.md#D005](DECISIONS.md)):
+- **Asynchronous Master-Slave Replication** ([DECISIONS.md#D005](DECISIONS.md#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync)):
   - **Full Sync**: RocksDB `Checkpoint` physical file transfer (CRC32 verified) with exact recovered `SequenceNumber` boundary and atomic DB swap on the replica.
   - **Incremental Sync**: Logical `WalOp` records embedded via `WriteBatch::PutLogData`, extracted from RocksDB WAL via `GetUpdatesSince()` (including multi-op WriteThread group commits), and replayed atomically with `replica_state` and deterministic `write_ts_ms` TTL evaluation.
   - **Eventual Consistency**: 1-to-N replicas, automatic reconnect with backoff, automatic WAL-gap fallback to full sync, read-only replica enforcement (`-READONLY`), and dynamic promotion via `REPLICAOF NO ONE`.
@@ -30,19 +30,19 @@ See [AGENTS.md](AGENTS.md) for architecture boundaries, [architecture.html](arch
 
 ## Prerequisites & Build
 
-1. Initialize the RocksDB submodule (if cloning fresh):
-   ```bash
-   git submodule update --init --recursive
-   ```
-2. Build `kvstore_server` and all test binaries (override `LIBCO_DIR` if `libco` lives elsewhere):
-   ```bash
-   cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLIBCO_DIR=/Users/ginobili/code/self/libco
-   cmake --build build -j
-   ```
-   Or using `Makefile`:
-   ```bash
-   make all
-   ```
+- CMake >= 3.16 and a C++20-capable compiler (RocksDB v11.12 is compiled with C++20 scoped strictly to `third_party/rocksdb`; all `kvstore` targets build as C++17).
+- RocksDB v11.12 source is vendored directly in `third_party/rocksdb/` (no `git submodule update` required).
+- Local `libco` source directory (default `LIBCO_DIR=/Users/ginobili/code/self/libco`; override via `-DLIBCO_DIR=...` if located elsewhere).
+
+Build `kvstore_server` and all test binaries:
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLIBCO_DIR=/Users/ginobili/code/self/libco
+cmake --build build -j
+```
+Or using `Makefile`:
+```bash
+make all
+```
 
 ## Running the Server
 
@@ -78,7 +78,7 @@ redis-cli -p 6380 REPLICAOF NO ONE   # Promote replica to writable master
 
 ## Verification & Benchmarking
 
-Full test runs require `bash` and `tclsh` in addition to the C++17 build toolchain.
+Full CTest runs require `bash` and `tclsh` in addition to the C++ build toolchain; `make verify-repl` and `make spec-diff-redis` require `python3`; `make format` and `make lint` require `clang-format` and `clang-tidy`.
 
 ```bash
 # Run full CTest suite (encoding, MPSC queue, RESP2, RocksDB storage, WAL op/checkpoint,
@@ -94,11 +94,13 @@ bash tests/redis/run_unit_tests.sh 127.0.0.1 6379
 # Run black-box differential & SIGKILL chaos replication consistency verifier
 make verify-repl
 
-# Run AddressSanitizer + UBSan and ThreadSanitizer suites (including replication & redis_unit_tests)
+# Run AddressSanitizer + UBSan, standalone UBSan, and ThreadSanitizer suites
 make test-asan
+make test-ubsan
 make test-tsan
 
-# Run clang-format and clang-tidy checks
+# Format sources and run clang-format / clang-tidy checks
+make format
 make lint
 
 # Optional implementation-independent verification suites (D008)

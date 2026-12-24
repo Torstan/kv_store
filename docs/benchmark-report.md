@@ -2,6 +2,8 @@
 
 本报告记录 `kvstore_server`（截至 **[D007](../DECISIONS.md#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis)**，默认线程配置 `--io-threads 4 --rocksdb-threads 4`，全程默认开启 RocksDB WAL 与 `PutLogData` 增量复制日志）在 **macOS ARM64 原生**与 **Linux ARM64 容器**双平台下的系统压测数据与完整复现方法，并与 `redis-server`、`cache_server`（D005）及 `cbtree` 横向对比。
 
+> **时效与边界说明**：本文数据为 **D007** 里程碑快照（采集于 [D008](../DECISIONS.md#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential) 形式化验证与解析/屏障修复之前），D008 之后尚未重跑全量压测。
+
 ---
 
 ## 1. 核心结论总览

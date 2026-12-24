@@ -1,6 +1,6 @@
 # kvstore_server v1 实施方案
 
-> 本文件为经评审确认的 v1 实施契约与设计基线，测试用例与生产代码均以本方案及 [DECISIONS.md](../DECISIONS.md) 为准。
+> **历史基线说明**：本文件为已冻结的 v1 实施契约与设计基线，仅保留历史对照。其中 [D001](../DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata) 的 3 个数据 CF 二进制编码、26 条核心数据命令语义及 [D002](../DECISIONS.md#d002-dual-thread-pool-execution-with-per-key-moodycamel-style-mpsc-queues-and-libco-wakeup-pipes) 双线程池隔离仍有效；自 v1 之后，仓库已新增 `replication` 第 4 CF、`src/replication/` 模块、复制控制命令与 5 步退出顺序（[D005](../DECISIONS.md#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync)）、WAL/缓存/批处理优化（[D006](../DECISIONS.md#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding)、[D007](../DECISIONS.md#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis)）及扩展验证体系（[D008](../DECISIONS.md#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential)）。当前架构与有效契约以根目录 [AGENTS.md](../AGENTS.md) 和 [DECISIONS.md](../DECISIONS.md) 为准。
 
 ## 1. 目标说明
 
