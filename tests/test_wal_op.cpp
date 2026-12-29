@@ -1,6 +1,4 @@
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -53,6 +51,27 @@ bool CopyDirectoryFiles(const std::string& src_dir, const std::string& dst_dir) 
                                ec);
     if (ec) return false;
   }
+  return true;
+}
+
+bool ReplayWalToSlave(StorageEngine& master, StorageEngine& slave, uint64_t start_seq,
+                      uint64_t* last_seq_out = nullptr, size_t* count_out = nullptr) {
+  std::unique_ptr<WalStream> stream;
+  bool gap = false;
+  if (!master.OpenWalStream(start_seq, &stream, &gap).ok() || gap || !stream) return false;
+  size_t count = 0;
+  uint64_t last_seq = 0;
+  for (;;) {
+    WalEntry entry;
+    bool has_entry = false;
+    if (!stream->NextBatch(&entry, &has_entry, &gap).ok() || gap) return false;
+    if (!has_entry) break;
+    if (!slave.ApplyReplicatedOp(entry.op, master.ReplId(), entry.seq_end).ok()) return false;
+    last_seq = entry.seq_end;
+    ++count;
+  }
+  if (last_seq_out) *last_seq_out = last_seq;
+  if (count_out) *count_out = count;
   return true;
 }
 
@@ -279,24 +298,9 @@ KV_TEST(WalStreamReplayAllTypesAndDeterministicTtlUnderClockSkew) {
   EXPECT_TRUE(bool_out);
 
   // Read logical WAL stream from master and apply every op to slave.
-  std::unique_ptr<WalStream> stream;
-  bool gap = false;
-  ASSERT_TRUE(master->OpenWalStream(start_seq, &stream, &gap).ok());
-  ASSERT_TRUE(!gap);
-  ASSERT_TRUE(stream != nullptr);
-
   size_t replayed_ops = 0;
   uint64_t last_seq_end = 0;
-  for (;;) {
-    WalEntry entry;
-    bool has_entry = false;
-    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-    ASSERT_TRUE(!gap);
-    if (!has_entry) break;
-    ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-    last_seq_end = entry.seq_end;
-    ++replayed_ops;
-  }
+  ASSERT_TRUE(ReplayWalToSlave(*master, *slave, start_seq, &last_seq_end, &replayed_ops));
   EXPECT_GE(replayed_ops, size_t{13});
   EXPECT_EQ(last_seq_end, master->LatestSequenceNumber());
 
@@ -423,18 +427,7 @@ KV_TEST(CheckpointConcurrentNonIdempotentWritesExactHandoff) {
                   .ok());
 
   // Stream incremental WAL strictly from exact_seq + 1 and apply to slave.
-  std::unique_ptr<WalStream> stream;
-  bool gap = false;
-  ASSERT_TRUE(master->OpenWalStream(ckpt_info.exact_seq + 1, &stream, &gap).ok());
-  ASSERT_TRUE(!gap);
-  for (;;) {
-    WalEntry entry;
-    bool has_entry = false;
-    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-    ASSERT_TRUE(!gap);
-    if (!has_entry) break;
-    ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-  }
+  ASSERT_TRUE(ReplayWalToSlave(*master, *slave, ckpt_info.exact_seq + 1));
 
   // Exact match proves zero duplicate application and zero missed writes across the Checkpoint
   // seam.
@@ -534,18 +527,7 @@ KV_TEST(GroupCommitConcurrentWalOpsAndReplicaRestartVersionIsolation) {
     });
     for (auto& t : writers) t.join();
 
-    std::unique_ptr<WalStream> stream;
-    bool gap = false;
-    ASSERT_TRUE(master->OpenWalStream(start_seq, &stream, &gap).ok());
-    ASSERT_TRUE(!gap);
-    for (;;) {
-      WalEntry entry;
-      bool has_entry = false;
-      ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-      ASSERT_TRUE(!gap);
-      if (!has_entry) break;
-      ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-    }
+    ASSERT_TRUE(ReplayWalToSlave(*master, *slave, start_seq));
 
     std::optional<std::string> v1, v2;
     ASSERT_TRUE(slave->Get("gc_c1", &v1).ok() && slave->Get("gc_c2", &v2).ok());
@@ -582,20 +564,8 @@ KV_TEST(GroupCommitConcurrentWalOpsAndReplicaRestartVersionIsolation) {
     ASSERT_TRUE(master->HSet("hk", {{"stale_field", "stale_val"}}, &added).ok());
     ASSERT_TRUE(master->Delete("hk", &deleted).ok());
 
-    std::unique_ptr<WalStream> stream;
-    bool gap = false;
-    ASSERT_TRUE(master->OpenWalStream(seq1, &stream, &gap).ok());
-    ASSERT_TRUE(!gap);
     uint64_t applied = 0;
-    for (;;) {
-      WalEntry entry;
-      bool has_entry = false;
-      ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-      ASSERT_TRUE(!gap);
-      if (!has_entry) break;
-      ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-      applied = entry.seq_end;
-    }
+    ASSERT_TRUE(ReplayWalToSlave(*master, *slave, seq1, &applied));
 
     // Reopen slave with lagging clock, then recreate "hk" on master and replay incrementally.
     slave.reset();
@@ -603,16 +573,7 @@ KV_TEST(GroupCommitConcurrentWalOpsAndReplicaRestartVersionIsolation) {
     ASSERT_TRUE(slave != nullptr);
 
     ASSERT_TRUE(master->HSet("hk", {{"fresh_field", "fresh_val"}}, &added).ok());
-    ASSERT_TRUE(master->OpenWalStream(applied + 1, &stream, &gap).ok());
-    ASSERT_TRUE(!gap);
-    for (;;) {
-      WalEntry entry;
-      bool has_entry = false;
-      ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-      ASSERT_TRUE(!gap);
-      if (!has_entry) break;
-      ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-    }
+    ASSERT_TRUE(ReplayWalToSlave(*master, *slave, applied + 1));
 
     std::vector<FieldValue> fields;
     ASSERT_TRUE(slave->HGetAll("hk", &fields).ok());
@@ -680,18 +641,7 @@ KV_TEST(CompactSetWalEliminatesDoublePayloadAndReplaysFaithfully) {
   for (auto& t : writers) t.join();
 
   // Replay everything from WAL onto slave and verify bit-for-bit convergence.
-  std::unique_ptr<WalStream> stream;
-  bool gap = false;
-  ASSERT_TRUE(master->OpenWalStream(start_seq, &stream, &gap).ok());
-  ASSERT_TRUE(!gap);
-  for (;;) {
-    WalEntry entry;
-    bool has_entry = false;
-    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-    ASSERT_TRUE(!gap);
-    if (!has_entry) break;
-    ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-  }
+  ASSERT_TRUE(ReplayWalToSlave(*master, *slave, start_seq));
 
   std::optional<std::string> v;
   ASSERT_TRUE(slave->Get("big_0", &v).ok() && v.has_value());
@@ -792,18 +742,7 @@ KV_TEST(BatchedWriteWalReplayAndWaitForWriteAfterDekkerWakeup) {
   EXPECT_EQ(added[2], int64_t{0});
 
   // Replay all batched ops onto slave and verify exact match.
-  std::unique_ptr<WalStream> stream;
-  bool gap = false;
-  ASSERT_TRUE(master->OpenWalStream(start_seq, &stream, &gap).ok());
-  ASSERT_TRUE(!gap);
-  for (;;) {
-    WalEntry entry;
-    bool has_entry = false;
-    ASSERT_TRUE(stream->NextBatch(&entry, &has_entry, &gap).ok());
-    ASSERT_TRUE(!gap);
-    if (!has_entry) break;
-    ASSERT_TRUE(slave->ApplyReplicatedOp(entry.op, master->ReplId(), entry.seq_end).ok());
-  }
+  ASSERT_TRUE(ReplayWalToSlave(*master, *slave, start_seq));
 
   std::optional<std::string> v;
   ASSERT_TRUE(slave->Get("bs1", &v).ok() && v.has_value());

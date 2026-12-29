@@ -1,5 +1,5 @@
 /-
-  KvStoreSpec/Repl.lean — Implementation-independent formal contract and
+  spec/lean/ReplSpec.lean — Implementation-independent formal contract and
   multi-step reachability/convergence proofs for `kvstore_server` D005
   asynchronous master-slave replication (Checkpoint Full Sync + Contiguous
   WAL Logical-Op Incremental Sync + Crash-Safe Replay + Read-Only Gating +

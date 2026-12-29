@@ -378,7 +378,7 @@ StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view
   StorageStatus s = StorageStatus::Ok();
   switch (op.type) {
     case WalOpType::kSet:
-      s = impl_->SetWithExpireAtInternal(op.key, op.value, op.expire_at_ms, &ctx);
+      s = impl_->SetWithExpireAtInternal(op.key, op.value, op.expire_at_ms, op.write_ts_ms, &ctx);
       break;
     case WalOpType::kDel: {
       bool deleted = false;
@@ -396,8 +396,13 @@ StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view
       break;
     }
     case WalOpType::kHSet: {
+      std::vector<FieldValueView> views;
+      views.reserve(op.fields.size());
+      for (const auto& fv : op.fields) {
+        views.push_back(FieldValueView{fv.field, fv.value});
+      }
       int64_t added = 0;
-      s = impl_->HSetInternal(op.key, op.fields, &added, &ctx);
+      s = impl_->HSetInternal(op.key, views.data(), views.size(), &added, &ctx);
       break;
     }
     case WalOpType::kHDel: {
@@ -421,8 +426,13 @@ StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view
       break;
     }
     case WalOpType::kSAdd: {
+      std::vector<std::string_view> views;
+      views.reserve(op.items.size());
+      for (const auto& m : op.items) {
+        views.emplace_back(m);
+      }
       int64_t added = 0;
-      s = impl_->SAddInternal(op.key, op.items, &added, &ctx);
+      s = impl_->SAddInternal(op.key, views.data(), views.size(), &added, &ctx);
       break;
     }
     case WalOpType::kSRem: {
@@ -519,7 +529,6 @@ StorageStatus StorageEngine::CreateCheckpoint(const std::string& checkpoint_dir,
   // Floor max_version with master's current wall clock so a restarted master with no new compound
   // keys still gives a lagging replica a safe version floor.
   const uint64_t clock_floor = ((impl_->NowMs() * 1000ULL) << 11U) | 1ULL;
-  out->dir = checkpoint_dir;
   out->exact_seq = exact_seq;
   out->max_version = std::max(impl_->version_gen.Current(), clock_floor);
   out->files = std::move(files);

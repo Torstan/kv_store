@@ -381,73 +381,35 @@ uint64_t StorageEngine::Impl::NextVersion() {
   return version_gen.Next(now_us);
 }
 
-StorageStatus StorageEngine::Impl::ReadMetadataInternal(std::string_view key,
-                                                        const uint64_t* fixed_now_ms, Metadata* out,
-                                                        std::string* raw_out) const {
-  auto expired = [&](const Metadata& meta) {
-    if (meta.expire_ms == 0) return false;
-    return meta.expire_ms <= (fixed_now_ms ? *fixed_now_ms : NowMs());
-  };
-
-  if (!raw_out) {
-    rocksdb::PinnableSlice pinned;
-    rocksdb::Status s = db->Get(rocksdb::ReadOptions(), metadata_cf,
-                                rocksdb::Slice(key.data(), key.size()), &pinned);
-    if (s.IsNotFound()) return StorageStatus::NotFound();
-    if (!s.ok()) return StorageStatus::IoError(s.ToString());
-
-    Metadata meta;
-    if (!Metadata::Decode(std::string_view(pinned.data(), pinned.size()), &meta)) {
-      return StorageStatus::IoError("corrupted metadata record");
-    }
-    if (expired(meta)) {
-      return StorageStatus::NotFound();
-    }
-    if (out) *out = meta;
-    return StorageStatus::Ok();
-  }
-
-  std::string raw;
+StorageStatus StorageEngine::Impl::ReadMetadata(std::string_view key, Metadata* out,
+                                                const uint64_t* fixed_now_ms, std::string* raw_out,
+                                                uint64_t* used_now_ms) const {
+  rocksdb::PinnableSlice pinned;
   rocksdb::Status s =
-      db->Get(rocksdb::ReadOptions(), metadata_cf, rocksdb::Slice(key.data(), key.size()), &raw);
+      db->Get(rocksdb::ReadOptions(), metadata_cf, rocksdb::Slice(key.data(), key.size()), &pinned);
   if (s.IsNotFound()) return StorageStatus::NotFound();
   if (!s.ok()) return StorageStatus::IoError(s.ToString());
 
   Metadata meta;
-  if (!Metadata::Decode(raw, &meta)) {
+  if (!Metadata::Decode(std::string_view(pinned.data(), pinned.size()), &meta)) {
     return StorageStatus::IoError("corrupted metadata record");
   }
-  if (expired(meta)) {
-    return StorageStatus::NotFound();
+  if (meta.expire_ms > 0) {
+    const uint64_t now_ms = fixed_now_ms ? *fixed_now_ms : NowMs();
+    if (used_now_ms) *used_now_ms = now_ms;
+    if (meta.expire_ms <= now_ms) {
+      return StorageStatus::NotFound();
+    }
   }
   if (out) *out = meta;
-  *raw_out = std::move(raw);
+  if (raw_out) raw_out->assign(pinned.data(), pinned.size());
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t now_ms,
-                                                  Metadata* out, std::string* raw_out) const {
-  return ReadMetadataInternal(key, &now_ms, out, raw_out);
-}
-
-StorageStatus StorageEngine::Impl::ReadMetadataLive(std::string_view key, Metadata* out,
-                                                    std::string* raw_out) const {
-  return ReadMetadataInternal(key, nullptr, out, raw_out);
-}
-
-StorageStatus StorageEngine::Impl::ReadCompoundForReadAt(std::string_view key,
-                                                         KeyType expected_type, uint64_t now_ms,
-                                                         Metadata* out) const {
-  StorageStatus s = ReadMetadataAt(key, now_ms, out);
-  if (!s.ok()) return s;
-  if (out->type != expected_type) return StorageStatus::WrongType();
-  return StorageStatus::Ok();
-}
-
-StorageStatus StorageEngine::Impl::ReadCompoundForReadLive(std::string_view key,
-                                                           KeyType expected_type,
-                                                           Metadata* out) const {
-  StorageStatus s = ReadMetadataLive(key, out);
+StorageStatus StorageEngine::Impl::ReadCompoundForRead(std::string_view key, KeyType expected_type,
+                                                       Metadata* out,
+                                                       const uint64_t* fixed_now_ms) const {
+  StorageStatus s = ReadMetadata(key, out, fixed_now_ms);
   if (!s.ok()) return s;
   if (out->type != expected_type) return StorageStatus::WrongType();
   return StorageStatus::Ok();
@@ -456,7 +418,7 @@ StorageStatus StorageEngine::Impl::ReadCompoundForReadLive(std::string_view key,
 StorageStatus StorageEngine::Impl::ReadCompoundForWriteAt(std::string_view key,
                                                           KeyType expected_type, uint64_t now_ms,
                                                           Metadata* out) {
-  StorageStatus s = ReadMetadataAt(key, now_ms, out);
+  StorageStatus s = ReadMetadata(key, out, &now_ms);
   if (s.is_not_found()) {
     *out = Metadata{};
     out->type = expected_type;
@@ -470,6 +432,67 @@ StorageStatus StorageEngine::Impl::ReadCompoundForWriteAt(std::string_view key,
   if (!s.ok()) return s;
   if (out->type != expected_type) return StorageStatus::WrongType();
   return StorageStatus::Ok();
+}
+
+void StorageEngine::Impl::MultiGetCompoundSubkeys(
+    KeyType expected_type,
+    const std::vector<std::pair<std::string_view, std::string_view>>& key_subkeys,
+    std::vector<size_t>* sub_indices, std::vector<rocksdb::PinnableSlice>* sub_vals,
+    std::vector<rocksdb::Status>* sub_rs, std::vector<StorageStatus>* statuses) const {
+  const size_t n = key_subkeys.size();
+  sub_indices->clear();
+  sub_vals->clear();
+  sub_rs->clear();
+  if (n == 0) return;
+
+  uint64_t now_ms = 0;
+  bool has_now = false;
+
+  std::vector<rocksdb::Slice> meta_slices;
+  meta_slices.reserve(n);
+  for (const auto& ks : key_subkeys) {
+    meta_slices.emplace_back(ks.first.data(), ks.first.size());
+  }
+  std::vector<rocksdb::PinnableSlice> meta_vals(n);
+  std::vector<rocksdb::Status> meta_rs(n);
+  db->MultiGet(rocksdb::ReadOptions(), metadata_cf, n, meta_slices.data(), meta_vals.data(),
+               meta_rs.data(), /*sorted_input=*/false);
+
+  std::vector<std::string> subkeys;
+  subkeys.reserve(n);
+  sub_indices->reserve(n);
+
+  for (size_t i = 0; i < n; ++i) {
+    if (meta_rs[i].IsNotFound()) continue;
+    if (!meta_rs[i].ok()) {
+      (*statuses)[i] = StorageStatus::IoError(meta_rs[i].ToString());
+      continue;
+    }
+    Metadata meta;
+    if (!Metadata::Decode(std::string_view(meta_vals[i].data(), meta_vals[i].size()), &meta)) {
+      (*statuses)[i] = StorageStatus::IoError("corrupted metadata record");
+      continue;
+    }
+    if (IsExpiredLazy(meta, &now_ms, &has_now)) continue;
+    if (meta.type != expected_type) {
+      (*statuses)[i] = StorageStatus::WrongType();
+      continue;
+    }
+    subkeys.push_back(EncodeSubKey(key_subkeys[i].first, meta.version, key_subkeys[i].second));
+    sub_indices->push_back(i);
+  }
+
+  if (subkeys.empty()) return;
+  const size_t m = subkeys.size();
+  std::vector<rocksdb::Slice> sub_slices;
+  sub_slices.reserve(m);
+  for (const auto& sk : subkeys) {
+    sub_slices.emplace_back(sk);
+  }
+  sub_vals->resize(m);
+  sub_rs->resize(m);
+  db->MultiGet(rocksdb::ReadOptions(), default_cf, m, sub_slices.data(), sub_vals->data(),
+               sub_rs->data(), /*sorted_input=*/false);
 }
 
 StorageStatus StorageEngine::Impl::CommitWriteBatch(rocksdb::WriteBatch* batch,

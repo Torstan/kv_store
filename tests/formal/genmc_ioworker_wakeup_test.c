@@ -1,5 +1,6 @@
 // GenMC weak-memory model verification of IoWorker coalesced wakeup-pipe +
-// completion queue handshake (src/server/server.cpp lines 238-244, 309-335):
+// completion queue handshake (src/server/server.cpp: IoWorker::Wake and
+// IoWorker::DispatcherCoroutine):
 //
 // Producer (RocksDB shard worker posting completion):
 //   1. committed[p].store(1, seq_cst)           (MpscBlockQueue::Enqueue)
@@ -8,9 +9,10 @@
 // Consumer (IoWorker::DispatcherCoroutine):
 //   1. DrainPipe()
 //   2. wakeup_pending.store(false, seq_cst)
-//   3. TryDequeue() -> committed[p].load(acquire)
-//   4. if (wakeup_pending.load(seq_cst)) continue;
-//   5. waitRead(pipe)  (blocks up to 50ms if pipe is empty!)
+//   3. atomic_thread_fence(seq_cst)
+//   4. TryDequeue() -> committed[p].load(acquire)
+//   5. if (wakeup_pending.load(seq_cst)) continue;
+//   6. waitRead(pipe)  (blocks up to 50ms if pipe is empty!)
 //
 // Liveness invariant: If the consumer reaches waitRead(pipe) while at least one
 // posted item has NOT been consumed yet, the pipe MUST be non-empty (zero lost

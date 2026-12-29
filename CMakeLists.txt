@@ -93,11 +93,10 @@ endif()
 target_compile_options(libco_runtime PRIVATE -fno-strict-aliasing -fPIC)
 target_link_libraries(libco_runtime PUBLIC Threads::Threads PRIVATE kvstore_sanitizer_flags)
 
-# --- Submodule dependency: RocksDB ---
+# --- Vendored dependency: RocksDB ---
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rocksdb/CMakeLists.txt")
   message(FATAL_ERROR
-      "RocksDB submodule not found at third_party/rocksdb. "
-      "Run: git submodule update --init --recursive")
+      "Vendored RocksDB source tree not found at third_party/rocksdb/CMakeLists.txt.")
 endif()
 set(WITH_TESTS OFF CACHE BOOL "" FORCE)
 set(WITH_BENCHMARK_TOOLS OFF CACHE BOOL "" FORCE)
@@ -200,7 +199,8 @@ if(KVSTORE_BUILD_TESTS)
   add_kvstore_test(test_resp tests/test_resp.cpp kvstore_protocol)
   add_kvstore_test(test_storage tests/test_storage.cpp kvstore_storage)
   add_kvstore_test(test_wal_op tests/test_wal_op.cpp kvstore_storage)
-  add_kvstore_test(test_shard_executor tests/test_shard_executor.cpp kvstore_runtime kvstore_command kvstore_storage)
+  add_kvstore_test(test_repl_protocol tests/test_repl_protocol.cpp kvstore_replication)
+  add_kvstore_test(test_shard_executor tests/test_shard_executor.cpp kvstore_runtime kvstore_command)
   add_kvstore_test(test_server_e2e tests/test_server_e2e.cpp kvstore_server_lib)
   add_kvstore_test(test_replication_e2e tests/test_replication_e2e.cpp kvstore_server_lib)
 

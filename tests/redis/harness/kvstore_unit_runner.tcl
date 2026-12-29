@@ -97,11 +97,6 @@ proc test {name body {expected __no_expected__}} {
         return
     }
     if {$expected ne "__no_expected__"} {
-        if {$expected eq "*0" && $result eq ""} {
-            incr passed
-            puts "PASS $name"
-            return
-        }
         if {![string match $expected $result]} {
             incr failed
             puts stderr "FAIL $name: expected '$expected' got '$result'"
@@ -112,30 +107,8 @@ proc test {name body {expected __no_expected__}} {
     puts "PASS $name"
 }
 
-proc start_server {args body} {
-    uplevel 1 $body
-}
-
-proc tags {args body} {
-    uplevel 1 $body
-}
-
 proc randomInt {max} {
     return [expr {int(rand() * $max)}]
-}
-
-proc randstring {min max {type alpha}} {
-    set len [expr {$min + [randomInt [expr {$max - $min + 1}]]}]
-    set chars abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
-    set out ""
-    for {set i 0} {$i < $len} {incr i} {
-        append out [string index $chars [randomInt [string length $chars]]]
-    }
-    return $out
-}
-
-proc randomValue {} {
-    return [randstring 1 16 alpha]
 }
 
 if {$argc < 3} {

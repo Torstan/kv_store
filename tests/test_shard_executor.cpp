@@ -120,8 +120,9 @@ KV_TEST(CommandDispatcherClassificationAndMultiKeyScatterGather) {
     std::mutex mu;
     std::condition_variable cv;
     bool done = false;
+    const auto route = CommandDispatcher::Classify(cmd);
     exec.SubmitForKey(0, cmd.args[1], [&]() {
-      CommandDispatcher::ExecuteSingleKey(*db, cmd, &resp);
+      CommandDispatcher::ExecuteSingleKey(*db, cmd, route.op, &resp);
       std::lock_guard<std::mutex> lk(mu);
       done = true;
       cv.notify_one();

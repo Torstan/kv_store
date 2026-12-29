@@ -16,7 +16,7 @@ StorageStatus StorageEngine::Impl::DeleteInternal(std::string_view key, bool* de
 
   const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = ReadMetadataAt(key, now_ms, &meta);
+  StorageStatus s = ReadMetadata(key, &meta, &now_ms);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -42,7 +42,7 @@ StorageStatus StorageEngine::Impl::PExpireAtInternal(std::string_view key, uint6
   const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
   std::string raw;
-  StorageStatus s = ReadMetadataAt(key, now_ms, &meta, &raw);
+  StorageStatus s = ReadMetadata(key, &meta, &now_ms, &raw);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -89,7 +89,7 @@ StorageStatus StorageEngine::Exists(std::string_view key, bool* exists) {
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadMetadataLive(key, &meta);
+  StorageStatus s = impl_->ReadMetadata(key, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -103,7 +103,7 @@ StorageStatus StorageEngine::Type(std::string_view key, KeyType* type) {
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadMetadataLive(key, &meta);
+  StorageStatus s = impl_->ReadMetadata(key, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -139,7 +139,8 @@ StorageStatus StorageEngine::Ttl(std::string_view key, int64_t* ttl_seconds) {
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadMetadataLive(key, &meta);
+  uint64_t now_ms = 0;
+  StorageStatus s = impl_->ReadMetadata(key, &meta, nullptr, nullptr, &now_ms);
   if (s.is_not_found()) {
     *ttl_seconds = -2;
     return StorageStatus::Ok();
@@ -148,12 +149,6 @@ StorageStatus StorageEngine::Ttl(std::string_view key, int64_t* ttl_seconds) {
 
   if (meta.expire_ms == 0) {
     *ttl_seconds = -1;
-    return StorageStatus::Ok();
-  }
-
-  const uint64_t now_ms = impl_->NowMs();
-  if (meta.expire_ms <= now_ms) {
-    *ttl_seconds = -2;
     return StorageStatus::Ok();
   }
 

@@ -111,13 +111,10 @@ def normalize_resp(
     *,
     unordered: bool = False,
     pair_unordered: bool = False,
-    zero_float: bool = False,
 ) -> Any:
     kind, val = resp
     if kind == "-":
         return ("-", val.split()[0] if val else "-")
-    if zero_float and kind == "$" and val == b"-0":
-        return ("$", b"0")
     if kind == "*" and val is not None:
         if pair_unordered and len(val) % 2 == 0:
             pairs = sorted((val[i], val[i + 1]) for i in range(0, len(val), 2))
@@ -127,9 +124,22 @@ def normalize_resp(
     return resp
 
 
-def wait_ready(port: int, timeout_s: float = 10.0) -> None:
+def wait_ready(
+    port: int,
+    proc: Optional[subprocess.Popen[bytes]] = None,
+    stderr_path: Optional[str] = None,
+    timeout_s: float = 10.0,
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            detail = ""
+            if stderr_path and os.path.exists(stderr_path):
+                with open(stderr_path, "r", encoding="utf-8", errors="replace") as f:
+                    detail = f"\nstderr:\n{f.read()[-1000:]}"
+            raise RuntimeError(
+                f"server on 127.0.0.1:{port} exited early with code {proc.returncode}{detail}"
+            )
         try:
             cli = RespClient("127.0.0.1", port, timeout=1.0)
             reply = cli.cmd("PING")
@@ -152,6 +162,10 @@ def run_diff(
     rd_port = pick_free_port()
     tmp_dir = tempfile.mkdtemp(prefix="kvstore_diff_redis_")
     kv_db = os.path.join(tmp_dir, "kv_db")
+    kv_stderr_path = os.path.join(tmp_dir, "kv_server.stderr")
+    rd_stderr_path = os.path.join(tmp_dir, "redis.stderr")
+    kv_stderr_file = open(kv_stderr_path, "wb")
+    rd_stderr_file = None
 
     kv_proc = subprocess.Popen(
         [
@@ -168,7 +182,7 @@ def run_diff(
             "2",
         ],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=kv_stderr_file,
     )
 
     rd_proc: Optional[subprocess.Popen[bytes]] = None
@@ -176,6 +190,7 @@ def run_diff(
     oracle_label = redis_image
     if redis_bin:
         oracle_label = redis_bin
+        rd_stderr_file = open(rd_stderr_path, "wb")
         rd_proc = subprocess.Popen(
             [
                 redis_bin,
@@ -189,7 +204,7 @@ def run_diff(
                 "no",
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=rd_stderr_file,
         )
     else:
         container_id = subprocess.check_output(
@@ -198,8 +213,8 @@ def run_diff(
         ).strip()
 
     try:
-        wait_ready(kv_port)
-        wait_ready(rd_port)
+        wait_ready(kv_port, proc=kv_proc, stderr_path=kv_stderr_path)
+        wait_ready(rd_port, proc=rd_proc, stderr_path=rd_stderr_path if rd_proc else None)
 
         c_kv = RespClient("127.0.0.1", kv_port)
         c_rd = RespClient("127.0.0.1", rd_port)
@@ -212,19 +227,14 @@ def run_diff(
             *,
             unordered: bool = False,
             pair_unordered: bool = False,
-            zero_float: bool = False,
             label: str = "",
         ) -> bool:
             nonlocal checked
             checked += 1
             r1 = c_kv.cmd(*args)
             r2 = c_rd.cmd(*args)
-            n1 = normalize_resp(
-                r1, unordered=unordered, pair_unordered=pair_unordered, zero_float=zero_float
-            )
-            n2 = normalize_resp(
-                r2, unordered=unordered, pair_unordered=pair_unordered, zero_float=zero_float
-            )
+            n1 = normalize_resp(r1, unordered=unordered, pair_unordered=pair_unordered)
+            n2 = normalize_resp(r2, unordered=unordered, pair_unordered=pair_unordered)
             if n1 != n2:
                 diffs.append((label, args, r1, r2))
                 return False
@@ -649,6 +659,9 @@ def run_diff(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+        kv_stderr_file.close()
+        if rd_stderr_file is not None:
+            rd_stderr_file.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

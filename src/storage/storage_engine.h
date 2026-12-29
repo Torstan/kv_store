@@ -69,7 +69,6 @@ struct CheckpointFile {
 };
 
 struct CheckpointInfo {
-  std::string dir;
   uint64_t exact_seq{0};
   uint64_t max_version{0};
   std::vector<CheckpointFile> files;
@@ -115,9 +114,8 @@ class StorageEngine {
   // Returns -2 if key does not exist or is expired, -1 if persistent, or >= 0 seconds.
   StorageStatus Ttl(std::string_view key, int64_t* ttl_seconds);
 
-  // --- String (4 core ops; GetForMGet supports MGET's nil-on-wrongtype rule) ---
+  // --- String (4 core ops; GetBatch supports MGET's nil-on-wrongtype rule) ---
   StorageStatus Get(std::string_view key, std::optional<std::string>* value);
-  StorageStatus GetForMGet(std::string_view key, std::optional<std::string>* value);
   void GetBatch(const std::vector<std::string_view>& keys,
                 std::vector<std::optional<std::string>>* values,
                 std::vector<StorageStatus>* statuses, bool nil_on_wrongtype = false);
@@ -128,8 +126,8 @@ class StorageEngine {
   // --- Hash (4 core ops) ---
   StorageStatus HSet(std::string_view key, const std::vector<FieldValue>& fields,
                      int64_t* added_count);
-  StorageStatus HSetSingle(std::string_view key, std::string_view field, std::string_view value,
-                           int64_t* added_count);
+  StorageStatus HSet(std::string_view key, const FieldValueView* fields, size_t field_count,
+                     int64_t* added_count);
   void HSetBatch(const std::vector<HSetBatchItem>& items, std::vector<int64_t>* added_counts,
                  std::vector<StorageStatus>* statuses);
   StorageStatus HGet(std::string_view key, std::string_view field,
@@ -153,7 +151,8 @@ class StorageEngine {
   // --- Set (4 core ops) ---
   StorageStatus SAdd(std::string_view key, const std::vector<std::string>& members,
                      int64_t* added_count);
-  StorageStatus SAddSingle(std::string_view key, std::string_view member, int64_t* added_count);
+  StorageStatus SAdd(std::string_view key, const std::string_view* members, size_t member_count,
+                     int64_t* added_count);
   void SAddBatch(const std::vector<SAddBatchItem>& items, std::vector<int64_t>* added_counts,
                  std::vector<StorageStatus>* statuses);
   StorageStatus SRem(std::string_view key, const std::vector<std::string>& members,

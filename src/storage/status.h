@@ -48,7 +48,6 @@ struct StorageStatus {
 
   bool ok() const noexcept { return code == StatusCode::kOk; }
   bool is_not_found() const noexcept { return code == StatusCode::kNotFound; }
-  bool is_wrong_type() const noexcept { return code == StatusCode::kWrongType; }
 
   static StorageStatus Ok() { return {StatusCode::kOk, {}}; }
   static StorageStatus NotFound() { return {StatusCode::kNotFound, {}}; }

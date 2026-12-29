@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -18,7 +17,11 @@ namespace {
 
 struct FakeClock {
   std::atomic<uint64_t> now_ms{1000000ULL};
-  uint64_t operator()() const { return now_ms.load(std::memory_order_relaxed); }
+  mutable std::atomic<uint64_t> calls{0};
+  uint64_t operator()() const {
+    calls.fetch_add(1, std::memory_order_relaxed);
+    return now_ms.load(std::memory_order_relaxed);
+  }
   void AdvanceMs(uint64_t delta) { now_ms.fetch_add(delta, std::memory_order_relaxed); }
 };
 
@@ -63,13 +66,23 @@ KV_TEST(StringGetSetIncrByAndMGetWrongType) {
   ASSERT_TRUE(db->Get("k1", &val).ok());
   EXPECT_EQ(*val, bin);
 
-  // SET with PX TTL and passive expiration.
+  // SET with PX TTL and passive expiration (single clock sample per Set/Ttl; 0 on persistent Ttl).
   SetOptions ttl_opt;
   ttl_opt.ttl_ms = 2500;
+  clock.calls.store(0, std::memory_order_relaxed);
   ASSERT_TRUE(db->Set("ephem", "10", ttl_opt).ok());
+  EXPECT_EQ(clock.calls.load(std::memory_order_relaxed), uint64_t{1});
+
   int64_t ttl_sec = 0;
+  clock.calls.store(0, std::memory_order_relaxed);
+  ASSERT_TRUE(db->Ttl("k1", &ttl_sec).ok());
+  EXPECT_EQ(ttl_sec, int64_t{-1});
+  EXPECT_EQ(clock.calls.load(std::memory_order_relaxed), uint64_t{0});
+
+  clock.calls.store(0, std::memory_order_relaxed);
   ASSERT_TRUE(db->Ttl("ephem", &ttl_sec).ok());
   EXPECT_GE(ttl_sec, int64_t{2});
+  EXPECT_EQ(clock.calls.load(std::memory_order_relaxed), uint64_t{1});
 
   // INCRBY must preserve existing TTL (Redis 6.0 contract).
   int64_t inc_out = 0;
@@ -93,12 +106,10 @@ KV_TEST(StringGetSetIncrByAndMGetWrongType) {
   ASSERT_TRUE(db->Set("notint", "12abc").ok());
   EXPECT_EQ(db->IncrBy("notint", 1, &inc_out).code, StatusCode::kInvalidArgument);
 
-  // GetForMGet returns nullopt for non-string keys (not WRONGTYPE).
+  // GET returns WRONGTYPE for non-string keys (MGET nil_on_wrongtype is covered in GetBatch).
   int64_t added = 0;
   ASSERT_TRUE(db->HSet("myhash", {{"f", "v"}}, &added).ok());
   EXPECT_EQ(db->Get("myhash", &val).code, StatusCode::kWrongType);
-  ASSERT_TRUE(db->GetForMGet("myhash", &val).ok());
-  EXPECT_FALSE(val.has_value());
 
   // SET overwrites any existing compound type cleanly.
   ASSERT_TRUE(db->Set("myhash", "now_string").ok());
@@ -485,7 +496,8 @@ KV_TEST(BatchReadWriteApisDuplicateKeysWrongTypeAndHSetOverwritePersistence) {
 
     // 2. GetBatch (plain vs nil_on_wrongtype) + expiration check.
     int64_t added = 0;
-    ASSERT_TRUE(db->HSetSingle("hash_k", "f1", "hv1", &added).ok());
+    const FieldValueView single_fv{"f1", "hv1"};
+    ASSERT_TRUE(db->HSet("hash_k", &single_fv, 1, &added).ok());
     EXPECT_EQ(added, int64_t{1});
 
     std::vector<std::optional<std::string>> vals;

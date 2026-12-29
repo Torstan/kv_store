@@ -94,19 +94,23 @@ struct WriteContext {
 
 // Private RocksDB state owned by StorageEngine::Impl.
 // Never included by public headers or modules outside src/storage/.
-struct StorageEngine::Impl {
-  StorageOptions options;
+struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding) -- cache-line
+                              // isolation
+  // Striped lock table is kStorageCacheLine-aligned; place first to avoid leading padding.
   mutable StripedSharedMutex db_mu;
+  StorageOptions options;
   std::unique_ptr<rocksdb::DB> db;
   rocksdb::ColumnFamilyHandle* default_cf{nullptr};
   rocksdb::ColumnFamilyHandle* metadata_cf{nullptr};
   rocksdb::ColumnFamilyHandle* zset_score_cf{nullptr};
   rocksdb::ColumnFamilyHandle* repl_cf{nullptr};
-  uint32_t metadata_cf_id{0};
   std::shared_ptr<ArchivedWalTrimmer> wal_trimmer;
   std::string self_repl_id;
-  alignas(kStorageCacheLine) VersionGenerator version_gen;
   std::function<uint64_t()> clock_ms;
+  uint32_t metadata_cf_id{0};
+
+  // Monotonic compound-key version generator isolated from read-mostly fields.
+  alignas(kStorageCacheLine) VersionGenerator version_gen;
 
   // Monotonic sequence tracker + CV for lock-order-safe WAL waiter wakeup (never acquires db_mu
   // under write_mu). write_waiters avoids touching write_mu/CV when no replica is waiting.
@@ -134,18 +138,18 @@ struct StorageEngine::Impl {
     return meta.expire_ms <= *cached_now_ms;
   }
 
-  StorageStatus ReadMetadataInternal(std::string_view key, const uint64_t* fixed_now_ms,
-                                     Metadata* out, std::string* raw_out = nullptr) const;
-  StorageStatus ReadMetadataAt(std::string_view key, uint64_t now_ms, Metadata* out,
-                               std::string* raw_out = nullptr) const;
-  StorageStatus ReadMetadataLive(std::string_view key, Metadata* out,
-                                 std::string* raw_out = nullptr) const;
-  StorageStatus ReadCompoundForReadAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
-                                      Metadata* out) const;
-  StorageStatus ReadCompoundForReadLive(std::string_view key, KeyType expected_type,
-                                        Metadata* out) const;
+  StorageStatus ReadMetadata(std::string_view key, Metadata* out,
+                             const uint64_t* fixed_now_ms = nullptr, std::string* raw_out = nullptr,
+                             uint64_t* used_now_ms = nullptr) const;
+  StorageStatus ReadCompoundForRead(std::string_view key, KeyType expected_type, Metadata* out,
+                                    const uint64_t* fixed_now_ms = nullptr) const;
   StorageStatus ReadCompoundForWriteAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
                                        Metadata* out);
+  void MultiGetCompoundSubkeys(
+      KeyType expected_type,
+      const std::vector<std::pair<std::string_view, std::string_view>>& key_subkeys,
+      std::vector<size_t>* sub_indices, std::vector<rocksdb::PinnableSlice>* sub_vals,
+      std::vector<rocksdb::Status>* sub_rs, std::vector<StorageStatus>* statuses) const;
 
   StorageStatus CommitWriteBatch(rocksdb::WriteBatch* batch, std::string_view log_data,
                                  WriteContext* ctx = nullptr);
@@ -161,10 +165,11 @@ struct StorageEngine::Impl {
   StorageStatus PExpireAtInternal(std::string_view key, uint64_t expire_at_ms, bool* updated,
                                   WriteContext* ctx);
   StorageStatus SetWithExpireAtInternal(std::string_view key, std::string_view value,
-                                        uint64_t expire_at_ms, WriteContext* ctx);
+                                        uint64_t expire_at_ms, uint64_t write_ts_ms,
+                                        WriteContext* ctx);
   StorageStatus IncrByInternal(std::string_view key, int64_t delta, int64_t* new_value,
                                WriteContext* ctx);
-  StorageStatus HSetInternal(std::string_view key, const std::vector<FieldValue>& fields,
+  StorageStatus HSetInternal(std::string_view key, const FieldValueView* fields, size_t field_count,
                              int64_t* added_count, WriteContext* ctx);
   StorageStatus HDelInternal(std::string_view key, const std::vector<std::string>& fields,
                              int64_t* removed_count, WriteContext* ctx);
@@ -174,8 +179,8 @@ struct StorageEngine::Impl {
                               int64_t* new_len, WriteContext* ctx);
   StorageStatus LPopInternal(std::string_view key, std::optional<std::string>* value,
                              WriteContext* ctx);
-  StorageStatus SAddInternal(std::string_view key, const std::vector<std::string>& members,
-                             int64_t* added_count, WriteContext* ctx);
+  StorageStatus SAddInternal(std::string_view key, const std::string_view* members,
+                             size_t member_count, int64_t* added_count, WriteContext* ctx);
   StorageStatus SRemInternal(std::string_view key, const std::vector<std::string>& members,
                              int64_t* removed_count, WriteContext* ctx);
   StorageStatus ZAddInternal(std::string_view key, const std::vector<ScoreMember>& members,

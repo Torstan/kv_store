@@ -371,29 +371,41 @@ class IoWorker {
     return true;
   }
 
-  void ExecuteAdminCommand(const protocol::CommandArgs& cmd, std::string* out_buf) {
+  void ExecuteAdminCommand(const protocol::CommandArgs& cmd, command::CommandOp op,
+                           std::string* out_buf) {
     if (!replication_) {
       protocol::RespEncoder::AppendError(out_buf, "ERR replication is not enabled");
       return;
     }
-    if (EqualsIgnoreCaseAscii(cmd.args[0], "INFO")) {
-      if (cmd.args.size() == 1 || EqualsIgnoreCaseAscii(cmd.args[1], "replication") ||
-          EqualsIgnoreCaseAscii(cmd.args[1], "all") ||
-          EqualsIgnoreCaseAscii(cmd.args[1], "default")) {
-        protocol::RespEncoder::AppendBulkString(out_buf, replication_->FormatInfoReplication());
-      } else {
-        protocol::RespEncoder::AppendBulkString(out_buf, "");
-      }
-      return;
-    }
-    if (EqualsIgnoreCaseAscii(cmd.args[0], "ROLE")) {
-      replication_->FormatRoleReply(out_buf);
-      return;
-    }
-    if (EqualsIgnoreCaseAscii(cmd.args[0], "REPLICAOF") ||
-        EqualsIgnoreCaseAscii(cmd.args[0], "SLAVEOF")) {
-      if (EqualsIgnoreCaseAscii(cmd.args[1], "NO") && EqualsIgnoreCaseAscii(cmd.args[2], "ONE")) {
-        auto s = replication_->PromoteToMaster();
+    switch (op) {
+      case command::CommandOp::kInfo:
+        if (cmd.args.size() == 1 || EqualsIgnoreCaseAscii(cmd.args[1], "replication") ||
+            EqualsIgnoreCaseAscii(cmd.args[1], "all") ||
+            EqualsIgnoreCaseAscii(cmd.args[1], "default")) {
+          protocol::RespEncoder::AppendBulkString(out_buf, replication_->FormatInfoReplication());
+        } else {
+          protocol::RespEncoder::AppendBulkString(out_buf, "");
+        }
+        return;
+      case command::CommandOp::kRole:
+        replication_->FormatRoleReply(out_buf);
+        return;
+      case command::CommandOp::kReplicaOf: {
+        if (EqualsIgnoreCaseAscii(cmd.args[1], "NO") && EqualsIgnoreCaseAscii(cmd.args[2], "ONE")) {
+          auto s = replication_->PromoteToMaster();
+          if (!s.ok()) {
+            protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
+          } else {
+            protocol::RespEncoder::AppendSimpleString(out_buf, "OK");
+          }
+          return;
+        }
+        uint64_t port = 0;
+        if (!ParseUint64Strict(cmd.args[2], &port) || port == 0 || port > 65535) {
+          protocol::RespEncoder::AppendError(out_buf, "ERR invalid master port");
+          return;
+        }
+        auto s = replication_->ReplicaOf(cmd.args[1], static_cast<uint16_t>(port));
         if (!s.ok()) {
           protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
         } else {
@@ -401,30 +413,11 @@ class IoWorker {
         }
         return;
       }
-      uint64_t port = 0;
-      if (!ParseUint64Strict(cmd.args[2], &port) || port == 0 || port > 65535) {
-        protocol::RespEncoder::AppendError(out_buf, "ERR invalid master port");
+      default:
+        protocol::RespEncoder::AppendError(out_buf, "ERR unsupported admin command");
         return;
-      }
-      auto s = replication_->ReplicaOf(cmd.args[1], static_cast<uint16_t>(port));
-      if (!s.ok()) {
-        protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
-      } else {
-        protocol::RespEncoder::AppendSimpleString(out_buf, "OK");
-      }
-      return;
     }
-    protocol::RespEncoder::AppendError(out_buf, "ERR unsupported admin command");
   }
-
-  struct SingleTaskCtx {
-    IoWorker* self{nullptr};
-    size_t shard{0};
-    const protocol::CommandArgs* cmd{nullptr};
-    command::CommandOp op{command::CommandOp::kUnknown};
-    std::string* reply{nullptr};
-    PendingRequest* req{nullptr};
-  };
 
   struct ShardBatchTaskCtx {
     IoWorker* self{nullptr};
@@ -435,16 +428,8 @@ class IoWorker {
 
   void ExecuteBarrierCommand(const protocol::CommandArgs& cmd, const command::CommandRoute& route,
                              co::CoCond& reply_cond, std::string* out_buf) {
-    if (route.kind == command::RouteKind::kError) {
-      out_buf->append(route.error_resp);
-      return;
-    }
-    if (route.kind == command::RouteKind::kLocal) {
-      command::CommandDispatcher::ExecuteLocal(cmd, out_buf);
-      return;
-    }
     if (route.kind == command::RouteKind::kAdmin) {
-      ExecuteAdminCommand(cmd, out_buf);
+      ExecuteAdminCommand(cmd, route.op, out_buf);
       return;
     }
     if (replication_ && replication_->IsReplica() && route.is_write) {
@@ -497,9 +482,7 @@ class IoWorker {
     }
 
     const bool is_replica = replication_ && replication_->IsReplica();
-    size_t routed_count = 0;
-    size_t single_idx = 0;
-    size_t single_shard = 0;
+    size_t active_shards = 0;
 
     for (size_t k = start; k < end; ++k) {
       replies[k].clear();
@@ -518,33 +501,11 @@ class IoWorker {
         continue;
       }
       const size_t shard = executor_.ShardForKey(cmds[k].args[1]);
+      if (shard_buckets[shard].empty()) ++active_shards;
       shard_buckets[shard].push_back(command::ShardBatchItem{&cmds[k], route.op, &replies[k]});
-      single_idx = k;
-      single_shard = shard;
-      ++routed_count;
     }
 
-    if (routed_count == 1) {
-      PendingRequest req{&reply_cond, 1};
-      SingleTaskCtx ctx{
-          this, single_shard, &cmds[single_idx], routes[single_idx].op, &replies[single_idx], &req};
-      bool submitted = executor_.Submit(worker_id_, single_shard, [ctx_ptr = &ctx]() {
-        command::CommandDispatcher::ExecuteSingleKey(ctx_ptr->self->storage_, *ctx_ptr->cmd,
-                                                     ctx_ptr->op, ctx_ptr->reply);
-        ctx_ptr->self->PostCompletion(ctx_ptr->shard, ctx_ptr->req);
-      });
-      if (!submitted) {
-        protocol::RespEncoder::AppendError(&replies[single_idx], "ERR server is shutting down");
-      } else {
-        while (req.remaining > 0) {
-          reply_cond.Timedwait(-1);
-        }
-      }
-    } else if (routed_count > 1) {
-      size_t active_shards = 0;
-      for (size_t s = 0; s < shard_count; ++s) {
-        if (!shard_buckets[s].empty()) ++active_shards;
-      }
+    if (active_shards > 0) {
       PendingRequest req{&reply_cond, active_shards};
       for (size_t s = 0; s < shard_count; ++s) {
         if (shard_buckets[s].empty()) continue;
@@ -815,30 +776,31 @@ struct KvStoreServer::Impl {
   }
 
   void RunAcceptThread() {
-    if (!co::ThreadEnv::Init()) return;
-    struct AcceptLoopState {
-      co::ThreadWorker tw{-1};
-      co::FdWatcher accept_watcher;
-      bool accept_done{false};
-      bool wake_done{false};
-    };
-    AcceptLoopState state;
+    size_t next_worker = 0;
+    while (!accept_stopping.load(std::memory_order_acquire)) {
+      struct pollfd pfds[2]{};
+      pfds[0].fd = listen_fd;
+      pfds[0].events = POLLIN;
+      pfds[1].fd = accept_wakeup_fds[0];
+      pfds[1].events = POLLIN;
 
-    // Monitor shutdown pipe in a sibling coroutine to immediately cancel accept_watcher.
-    co::schedule(co::make_task([this, &state]() {
-      co::FdWatcher wake_watcher;
-      while (!accept_stopping.load(std::memory_order_acquire)) {
-        short revents = 0;
-        wake_watcher.waitRead(accept_wakeup_fds[0], 50, &revents);
+      const int pr = ::poll(pfds, 2, -1);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if ((static_cast<unsigned int>(pfds[1].revents) & static_cast<unsigned int>(POLLIN)) != 0U) {
         DrainPipe(accept_wakeup_fds[0]);
       }
-      wake_watcher.detach();
-      state.accept_watcher.cancel();
-      state.wake_done = true;
-    }));
+      if (accept_stopping.load(std::memory_order_acquire)) break;
 
-    co::schedule(co::make_task([this, &state]() {
-      size_t next_worker = 0;
+      const unsigned int err_mask =
+          static_cast<unsigned int>(POLLERR) | static_cast<unsigned int>(POLLNVAL);
+      if ((static_cast<unsigned int>(pfds[0].revents) & err_mask) != 0U) break;
+      if ((static_cast<unsigned int>(pfds[0].revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        continue;
+      }
+
       while (!accept_stopping.load(std::memory_order_acquire)) {
         sockaddr_in client_addr{};
         socklen_t len = sizeof(client_addr);
@@ -856,35 +818,23 @@ struct KvStoreServer::Impl {
           continue;
         }
         if (errno == EMFILE || errno == ENFILE) {
-          // Back off briefly under fd exhaustion instead of terminating the accept loop.
-          short revents = 0;
-          state.accept_watcher.waitRead(listen_fd, 10, &revents);
-          continue;
+          // Back off briefly under fd exhaustion while remaining wakeable on stop pipe.
+          struct pollfd stop_pfd{};
+          stop_pfd.fd = accept_wakeup_fds[0];
+          stop_pfd.events = POLLIN;
+          (void)::poll(&stop_pfd, 1, 10);
+          if ((static_cast<unsigned int>(stop_pfd.revents) & static_cast<unsigned int>(POLLIN)) !=
+              0U) {
+            DrainPipe(accept_wakeup_fds[0]);
+          }
+          break;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          short revents = 0;
-          int rc = state.accept_watcher.waitRead(listen_fd, 50, &revents);
-          if (accept_stopping.load(std::memory_order_acquire)) break;
-          if (rc < 0) break;
-          continue;
+          break;
         }
-        break;
+        return;
       }
-      state.accept_watcher.detach();
-      state.accept_done = true;
-    }));
-
-    state.tw.run_loop(false);
-    co::co_eventloop(
-        [](void* arg) -> int {
-          auto* st = static_cast<AcceptLoopState*>(arg);
-          st->tw.run_loop(false);
-          if (st->accept_done && st->wake_done) {
-            return -1;
-          }
-          return 0;
-        },
-        &state);
+    }
   }
 };
 

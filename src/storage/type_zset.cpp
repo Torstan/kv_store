@@ -117,7 +117,7 @@ StorageStatus StorageEngine::Impl::ZRemInternal(std::string_view key,
 
   const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = ReadCompoundForReadAt(key, KeyType::kZSet, now_ms, &meta);
+  StorageStatus s = ReadCompoundForRead(key, KeyType::kZSet, &meta, &now_ms);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -190,7 +190,7 @@ StorageStatus StorageEngine::ZScore(std::string_view key, std::string_view membe
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kZSet, &meta);
+  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kZSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -216,7 +216,7 @@ StorageStatus StorageEngine::ZRange(std::string_view key, int64_t start, int64_t
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kZSet, &meta);
+  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kZSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();

@@ -1,16 +1,28 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "protocol/resp.h"
+#include "replication/repl_protocol.h"
 #include "replication/replication_manager.h"
 #include "runtime/shard_executor.h"
 #include "server/server.h"
 #include "storage/storage_engine.h"
+#include "storage/wal_op.h"
 #include "tcp_resp_client.h"
 #include "test_util.h"
 
@@ -493,6 +505,445 @@ KV_TEST(HighThroughputIncrementalReplay) {
     total += std::stoll(val);
   }
   EXPECT_EQ(total, static_cast<int64_t>(kWriters * kBatchesPerWriter * kBatchSize));
+}
+
+KV_TEST(ReplicaRejectsWalSequenceGapAndPartialOverlapAndResyncs) {
+  kvstore::test::TempDir seed_dir("repl_seq_seed");
+  kvstore::test::TempDir ckpt_work("repl_seq_ckpt");
+  kvstore::test::TempDir slave_dir("repl_seq_slave");
+
+  const std::string ckpt_dir = ckpt_work.Path() + "/ckpt";
+  CheckpointInfo ckpt_info;
+  std::string mock_master_id;
+  {
+    StorageOptions sopts;
+    sopts.db_path = seed_dir.Path();
+    std::unique_ptr<StorageEngine> seed_db;
+    ASSERT_TRUE(StorageEngine::Open(sopts, &seed_db).ok());
+    ASSERT_TRUE(seed_db->Set("seed_k", "seed_v").ok());
+    ASSERT_TRUE(seed_db->CreateCheckpoint(ckpt_dir, &ckpt_info).ok());
+    mock_master_id = seed_db->ReplId();
+  }
+  ASSERT_TRUE(ckpt_info.exact_seq >= 2);
+  ASSERT_TRUE(!ckpt_info.files.empty());
+
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(listen_fd >= 0);
+  int reuse = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_TRUE(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  ASSERT_TRUE(::listen(listen_fd, 8) == 0);
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_TRUE(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+  const uint16_t mock_port = ntohs(addr.sin_port);
+  ASSERT_TRUE(mock_port > 0);
+
+  std::atomic<bool> stop_mock{false};
+  std::atomic<bool> mock_ready_done{false};
+  std::atomic<bool> conn1_acked_gap{false};
+  std::atomic<bool> conn2_acked_overlap{false};
+  std::atomic<bool> conn3_acked_dup{false};
+  std::atomic<bool> conn3_acked_good{false};
+  std::string conn2_psync_id;
+  std::string conn2_psync_seq;
+  std::string conn3_psync_id;
+  std::string conn3_psync_seq;
+
+  auto accept_one = [&](int timeout_ms) -> int {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!stop_mock.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      int pr = PollReadable(listen_fd, 50, stop_mock);
+      if (pr < 0) return -1;
+      if (pr == 0) continue;
+      int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd >= 0) {
+        ConfigureReplicationSocket(cfd);
+        return cfd;
+      }
+    }
+    return -1;
+  };
+
+  auto read_psync = [&](int cfd, std::vector<std::string>* args_out) -> bool {
+    kvstore::protocol::RespParser parser;
+    kvstore::protocol::CommandArgs cmd;
+    char ch = 0;
+    for (int i = 0; i < 512; ++i) {
+      if (!RecvExact(cfd, &ch, 1, stop_mock, 3000)) return false;
+      parser.Feed(std::string_view(&ch, 1));
+      auto st = parser.TryPop(&cmd);
+      if (st == kvstore::protocol::ParseStatus::kOk) {
+        *args_out = std::move(cmd.args);
+        return true;
+      }
+      if (st == kvstore::protocol::ParseStatus::kProtocolError) return false;
+    }
+    return false;
+  };
+
+  auto send_full_sync = [&](int cfd) -> bool {
+    const std::string hdr = "+FULLRESYNC " + mock_master_id + " " +
+                            std::to_string(ckpt_info.exact_seq) + " " +
+                            std::to_string(ckpt_info.max_version) + " " +
+                            std::to_string(ckpt_info.files.size()) + "\r\n";
+    if (!SendAll(cfd, hdr.data(), hdr.size(), stop_mock)) return false;
+    for (const auto& cf : ckpt_info.files) {
+      FileHeaderFrame fh{cf.relative_name, cf.size_bytes, cf.crc32};
+      if (!SendFileHeader(cfd, fh, stop_mock)) return false;
+      std::ifstream ifs(std::filesystem::path(ckpt_dir) / cf.relative_name, std::ios::binary);
+      if (!ifs.is_open()) return false;
+      char buf[16 * 1024];
+      uint64_t remaining = cf.size_bytes;
+      while (remaining > 0) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), remaining));
+        ifs.read(buf, static_cast<std::streamsize>(want));
+        std::streamsize got = ifs.gcount();
+        if (got <= 0) return false;
+        if (!SendAll(cfd, buf, static_cast<size_t>(got), stop_mock)) return false;
+        remaining -= static_cast<uint64_t>(got);
+      }
+    }
+    if (!SendU64Frame(cfd, FrameType::kFullSyncEnd, ckpt_info.exact_seq, stop_mock)) return false;
+    uint8_t ack_t = 0;
+    uint64_t ack_seq = 0;
+    return RecvExact(cfd, &ack_t, 1, stop_mock, 5000) &&
+           ack_t == static_cast<uint8_t>(FrameType::kAck) &&
+           RecvU64FrameBody(cfd, &ack_seq, stop_mock) && ack_seq == ckpt_info.exact_seq;
+  };
+
+  auto wait_ack_or_eof = [&](int cfd, uint64_t* ack_out) -> bool {
+    uint8_t t = 0;
+    if (!RecvExact(cfd, &t, 1, stop_mock, 2000)) return false;
+    if (t != static_cast<uint8_t>(FrameType::kAck)) return false;
+    return RecvU64FrameBody(cfd, ack_out, stop_mock);
+  };
+
+  std::thread mock_master([&]() {
+    // Round 1: deliver a valid-CRC WalOp frame with a sequence gap (seq_start = exact_seq + 2).
+    {
+      int cfd = accept_one(5000);
+      if (cfd < 0) return;
+      std::vector<std::string> psync;
+      if (!read_psync(cfd, &psync) || psync.size() < 3 || !send_full_sync(cfd)) {
+        ::close(cfd);
+        return;
+      }
+      WalOp gap_op;
+      gap_op.type = WalOpType::kSet;
+      gap_op.write_ts_ms = 1000;
+      gap_op.key = "gap_key";
+      gap_op.value = "bad_gap_val";
+      std::string payload;
+      EncodeWalOp(gap_op, &payload);
+      if (!SendWalOpFrame(cfd, ckpt_info.exact_seq + 2, ckpt_info.exact_seq + 2, payload,
+                          stop_mock)) {
+        ::close(cfd);
+        return;
+      }
+      uint64_t ack_seq = 0;
+      if (wait_ack_or_eof(cfd, &ack_seq)) {
+        conn1_acked_gap.store(true, std::memory_order_release);
+      }
+      ::close(cfd);
+    }
+
+    // Round 2: replica must reconnect requesting full sync (PSYNC ? 0), then reject partial
+    // overlap (seq_start = exact_seq, seq_end = exact_seq + 1).
+    {
+      int cfd = accept_one(5000);
+      if (cfd < 0) return;
+      std::vector<std::string> psync;
+      if (!read_psync(cfd, &psync) || psync.size() < 3) {
+        ::close(cfd);
+        return;
+      }
+      conn2_psync_id = psync[1];
+      conn2_psync_seq = psync[2];
+      if (!send_full_sync(cfd)) {
+        ::close(cfd);
+        return;
+      }
+      WalOp overlap_op;
+      overlap_op.type = WalOpType::kIncrBy;
+      overlap_op.write_ts_ms = 1001;
+      overlap_op.key = "overlap_cnt";
+      overlap_op.delta = 1;
+      std::string payload;
+      EncodeWalOp(overlap_op, &payload);
+      if (!SendWalOpFrame(cfd, ckpt_info.exact_seq, ckpt_info.exact_seq + 1, payload, stop_mock)) {
+        ::close(cfd);
+        return;
+      }
+      uint64_t ack_seq = 0;
+      if (wait_ack_or_eof(cfd, &ack_seq)) {
+        conn2_acked_overlap.store(true, std::memory_order_release);
+      }
+      ::close(cfd);
+    }
+
+    // Round 3: replica reconnects requesting full sync (PSYNC ? 0), skips idempotent duplicate
+    // (seq_end == exact_seq), and applies contiguous (exact_seq + 1, exact_seq + 1).
+    {
+      int cfd = accept_one(5000);
+      if (cfd < 0) return;
+      std::vector<std::string> psync;
+      if (!read_psync(cfd, &psync) || psync.size() < 3) {
+        ::close(cfd);
+        return;
+      }
+      conn3_psync_id = psync[1];
+      conn3_psync_seq = psync[2];
+      if (!send_full_sync(cfd)) {
+        ::close(cfd);
+        return;
+      }
+
+      WalOp dup_op;
+      dup_op.type = WalOpType::kIncrBy;
+      dup_op.write_ts_ms = 1002;
+      dup_op.key = "dup_cnt";
+      dup_op.delta = 1;
+      std::string dup_payload;
+      EncodeWalOp(dup_op, &dup_payload);
+      if (SendWalOpFrame(cfd, ckpt_info.exact_seq, ckpt_info.exact_seq, dup_payload, stop_mock)) {
+        uint64_t ack_seq = 0;
+        if (wait_ack_or_eof(cfd, &ack_seq) && ack_seq == ckpt_info.exact_seq) {
+          conn3_acked_dup.store(true, std::memory_order_release);
+        }
+      }
+
+      WalOp good_op;
+      good_op.type = WalOpType::kSet;
+      good_op.write_ts_ms = 1003;
+      good_op.key = "good_key";
+      good_op.value = "good_val";
+      std::string good_payload;
+      EncodeWalOp(good_op, &good_payload);
+      if (SendWalOpFrame(cfd, ckpt_info.exact_seq + 1, ckpt_info.exact_seq + 1, good_payload,
+                         stop_mock)) {
+        uint64_t ack_seq = 0;
+        if (wait_ack_or_eof(cfd, &ack_seq) && ack_seq == ckpt_info.exact_seq + 1) {
+          conn3_acked_good.store(true, std::memory_order_release);
+        }
+      }
+
+      mock_ready_done.store(true, std::memory_order_release);
+      while (!stop_mock.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      ::close(cfd);
+    }
+  });
+
+  ServerNode slave;
+  struct MockCleanup {
+    std::atomic<bool>& stop;
+    ServerNode& node;
+    std::thread& th;
+    int& lfd;
+    void StopNow() {
+      stop.store(true, std::memory_order_release);
+      node.Stop();
+      if (th.joinable()) th.join();
+      if (lfd >= 0) {
+        ::close(lfd);
+        lfd = -1;
+      }
+    }
+    ~MockCleanup() { StopNow(); }
+  } cleanup{stop_mock, slave, mock_master, listen_fd};
+
+  ASSERT_TRUE(slave.Start(slave_dir.Path(), "127.0.0.1", mock_port));
+
+  bool completed =
+      WaitUntil([&]() { return mock_ready_done.load(std::memory_order_acquire); }, 8000);
+
+  TcpRespClient sc;
+  ASSERT_TRUE(sc.Connect(slave.port));
+  const std::string seed_reply = sc.Command({"GET", "seed_k"});
+  const std::string gap_reply = sc.Command({"GET", "gap_key"});
+  const std::string overlap_reply = sc.Command({"GET", "overlap_cnt"});
+  const std::string dup_reply = sc.Command({"GET", "dup_cnt"});
+  const std::string good_reply = sc.Command({"GET", "good_key"});
+  const std::string info_body = UnwrapBulk(sc.Command({"INFO", "replication"}));
+
+  cleanup.StopNow();
+
+  EXPECT_TRUE(completed);
+  EXPECT_FALSE(conn1_acked_gap.load(std::memory_order_acquire));
+  EXPECT_EQ(conn2_psync_id, std::string("?"));
+  EXPECT_EQ(conn2_psync_seq, std::string("0"));
+  EXPECT_FALSE(conn2_acked_overlap.load(std::memory_order_acquire));
+  EXPECT_EQ(conn3_psync_id, std::string("?"));
+  EXPECT_EQ(conn3_psync_seq, std::string("0"));
+  EXPECT_TRUE(conn3_acked_dup.load(std::memory_order_acquire));
+  EXPECT_TRUE(conn3_acked_good.load(std::memory_order_acquire));
+  EXPECT_EQ(seed_reply, std::string("$6\r\nseed_v\r\n"));
+  EXPECT_EQ(gap_reply, std::string("$-1\r\n"));
+  EXPECT_EQ(overlap_reply, std::string("$-1\r\n"));
+  EXPECT_EQ(dup_reply, std::string("$-1\r\n"));
+  EXPECT_EQ(good_reply, std::string("$8\r\ngood_val\r\n"));
+  EXPECT_EQ(ExtractInfoField(info_body, "slave_repl_offset"),
+            std::to_string(ckpt_info.exact_seq + 1));
+}
+
+KV_TEST(MasterFeedSessionClosesSocketImmediatelyOnExit) {
+  kvstore::test::TempDir m_dir("repl_fd_close_m");
+  ServerNode master;
+  ASSERT_TRUE(master.Start(m_dir.Path()));
+
+  TcpRespClient mc;
+  ASSERT_TRUE(mc.Connect(master.port));
+  EXPECT_EQ(mc.Command({"SET", "k", "v"}), "+OK\r\n");
+  const std::string master_id =
+      ExtractInfoField(UnwrapBulk(mc.Command({"INFO", "replication"})), "master_replid");
+  ASSERT_TRUE(!master_id.empty());
+
+  std::atomic<bool> cancel{false};
+  int fd = ConnectTcpWithCancel("127.0.0.1", master.port, 3000, cancel);
+  ASSERT_TRUE(fd >= 0);
+  struct FdCloser {
+    int& f;
+    ~FdCloser() {
+      if (f >= 0) ::close(f);
+    }
+  } fd_closer{fd};
+
+  // Perform +CONTINUE PSYNC so master hands off fd to a FeedSession thread.
+  const std::string psync = TcpRespClient::EncodeCmd({"PSYNC", master_id, "1", "0"});
+  ASSERT_TRUE(SendAll(fd, psync.data(), psync.size(), cancel));
+  std::string line;
+  ASSERT_TRUE(RecvLineCrlf(fd, &line, 256, cancel, 3000));
+  ASSERT_TRUE(line.rfind("+CONTINUE ", 0) == 0);
+
+  // Send an invalid client frame byte (not kAck) so DrainSlaveAcks fails and RunFeedSession exits,
+  // while master remains running with NO subsequent replica connection to trigger reaping.
+  const uint8_t bad_frame_type = 0xFF;
+  ASSERT_TRUE(SendAll(fd, &bad_frame_type, 1, cancel));
+
+  // Wait until master reports connected_slaves == 0 (FeedSession thread has exited).
+  ASSERT_TRUE(WaitUntil([&]() {
+    return ExtractInfoField(UnwrapBulk(mc.Command({"INFO", "replication"})), "connected_slaves") ==
+           "0";
+  }));
+
+  // Master must have closed its peer socket immediately upon FeedSession exit (EOF observed).
+  bool peer_closed = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while (std::chrono::steady_clock::now() < deadline) {
+    int pr = PollReadable(fd, 50, cancel);
+    if (pr < 0) {
+      peer_closed = true;
+      break;
+    }
+    if (pr == 0) continue;
+    char buf[64];
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n == 0) {
+      peer_closed = true;
+      break;
+    }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      peer_closed = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(peer_closed);
+}
+
+KV_TEST(ReplicaRejectsMalformedFullResyncHeadersAndReconnectsCleanly) {
+  kvstore::test::TempDir slave_dir("repl_bad_hdr_slave");
+
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(listen_fd >= 0);
+  int reuse = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_TRUE(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  ASSERT_TRUE(::listen(listen_fd, 8) == 0);
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_TRUE(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+  const uint16_t mock_port = ntohs(addr.sin_port);
+  ASSERT_TRUE(mock_port > 0);
+
+  std::atomic<bool> stop_mock{false};
+  std::atomic<int> bad_rounds_served{0};
+  const std::vector<std::string> malformed_replies = {
+      "+FULLRESYNC mid -1 1 0\r\n",
+      "+FULLRESYNC mid 10abc 1 0\r\n",
+      "+FULLRESYNC mid 1 2\r\n",
+  };
+
+  std::thread mock_master([&]() {
+    for (const auto& reply : malformed_replies) {
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      int cfd = -1;
+      while (!stop_mock.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline) {
+        int pr = PollReadable(listen_fd, 50, stop_mock);
+        if (pr <= 0) continue;
+        cfd = ::accept(listen_fd, nullptr, nullptr);
+        if (cfd >= 0) break;
+      }
+      if (cfd < 0) return;
+      ConfigureReplicationSocket(cfd);
+      kvstore::protocol::RespParser parser;
+      kvstore::protocol::CommandArgs cmd;
+      char ch = 0;
+      bool got_psync = false;
+      for (int i = 0; i < 512; ++i) {
+        if (!RecvExact(cfd, &ch, 1, stop_mock, 2000)) break;
+        parser.Feed(std::string_view(&ch, 1));
+        if (parser.TryPop(&cmd) == kvstore::protocol::ParseStatus::kOk) {
+          got_psync = true;
+          break;
+        }
+      }
+      if (got_psync) {
+        (void)SendAll(cfd, reply.data(), reply.size(), stop_mock);
+        bad_rounds_served.fetch_add(1, std::memory_order_release);
+      }
+      ::close(cfd);
+    }
+  });
+
+  ServerNode slave;
+  struct Cleanup {
+    std::atomic<bool>& stop;
+    ServerNode& node;
+    std::thread& th;
+    int& lfd;
+    ~Cleanup() {
+      stop.store(true, std::memory_order_release);
+      node.Stop();
+      if (th.joinable()) th.join();
+      if (lfd >= 0) {
+        ::close(lfd);
+        lfd = -1;
+      }
+    }
+  } cleanup{stop_mock, slave, mock_master, listen_fd};
+
+  ASSERT_TRUE(slave.Start(slave_dir.Path(), "127.0.0.1", mock_port));
+  ASSERT_TRUE(WaitUntil([&]() {
+    return bad_rounds_served.load(std::memory_order_acquire) ==
+           static_cast<int>(malformed_replies.size());
+  }));
+
+  TcpRespClient sc;
+  ASSERT_TRUE(sc.Connect(slave.port));
+  const std::string info = UnwrapBulk(sc.Command({"INFO", "replication"}));
+  EXPECT_EQ(ExtractInfoField(info, "master_link_status"), std::string("down"));
+  EXPECT_EQ(ExtractInfoField(info, "master_sync_in_progress"), std::string("0"));
+  EXPECT_EQ(ExtractInfoField(info, "slave_repl_offset"), std::string("0"));
 }
 
 KV_TEST_MAIN()

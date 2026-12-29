@@ -1,5 +1,4 @@
 #include <string>
-#include <vector>
 
 #include "protocol/resp.h"
 #include "test_util.h"

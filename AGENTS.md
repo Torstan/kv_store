@@ -73,7 +73,7 @@ These project-specific outcomes are unacceptable. They may raise verification re
 ```text
 Client Request Path:
   TCP Client
-    -> Accept thread (libco FdWatcher, round-robin fd dispatch)
+    -> Accept thread (POSIX poll on listen_fd + wakeup pipe, round-robin fd dispatch)
     -> IoWorker i (libco ThreadEnv, per-connection coroutine + RespParser)
     -> CommandDispatcher::Classify (zero-alloc CommandOp)
          - kLocal (PING) / kAdmin (REPLICAOF, SLAVEOF, INFO, ROLE): handled on IoWorker
@@ -114,7 +114,7 @@ Async Master-Slave Replication Path (D005):
 
 ## Verification Entrypoints
 
-- **Pre-commit Gate**: Before committing code, run `make test` from the repository root and confirm all tests pass. `make test` builds the project and executes all test cases via CTest (`test_encoding`, `test_mpsc_queue`, `test_resp`, `test_storage`, `test_wal_op`, `test_shard_executor`, `test_server_e2e`, `test_replication_e2e`, and `redis_unit_tests`; excludes `make lint`).
+- **Pre-commit Gate**: Before committing code, run `make test` from the repository root and confirm all tests pass. `make test` builds the project and executes all test cases via CTest (`test_encoding`, `test_mpsc_queue`, `test_resp`, `test_storage`, `test_wal_op`, `test_repl_protocol`, `test_shard_executor`, `test_server_e2e`, `test_replication_e2e`, and `redis_unit_tests`; excludes `make lint`).
 - Standalone Redis 6.0 Tcl compatibility suite: `make test-redis` (or `bash tests/redis/run_unit_tests.sh <host> <port>`)
 - Black-box differential & SIGKILL chaos replication consistency verifier: `make verify-repl`
 - Sanitizer suites: `make test-asan` (ASan + UBSan), `make test-ubsan`, `make test-tsan`

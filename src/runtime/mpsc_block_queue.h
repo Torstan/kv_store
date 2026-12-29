@@ -200,7 +200,8 @@ class MpscBlockQueue {
       pq.head_block = next;
       pq.head_slot = 0;
       delete drained;
-      reclaimed_blocks_.fetch_add(1, std::memory_order_relaxed);
+      reclaimed_blocks_.store(reclaimed_blocks_.load(std::memory_order_relaxed) + 1,
+                              std::memory_order_relaxed);
     }
 
     Block* blk = pq.head_block;
@@ -222,14 +223,18 @@ class MpscBlockQueue {
     return true;
   }
 
+  // Read-mostly immutable after construction (read by all producers on Enqueue).
   size_t max_producers_{0};
   std::vector<std::unique_ptr<ProducerSubQueue>> producers_;
-  size_t rr_cursor_{0};
 
+  // Consumer-only state on a dedicated cache line (never touched by producers).
+  alignas(kCacheLine) size_t rr_cursor_{0};
+  std::atomic<size_t> reclaimed_blocks_{0};
+
+  // Cross-thread sleep/wake handshake on its own cache line.
   alignas(kCacheLine) std::atomic<bool> consumer_sleeping_{false};
   std::mutex wait_mu_;
   std::condition_variable wait_cv_;
-  std::atomic<size_t> reclaimed_blocks_{0};
 };
 
 }  // namespace kvstore::runtime

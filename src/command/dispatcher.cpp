@@ -184,6 +184,29 @@ CommandRoute SyntaxError() {
   return route;
 }
 
+bool ParseSetOptions(const protocol::CommandArgs& cmd, SetOptions* opts, std::string* out_resp) {
+  if (cmd.args.size() != 5) return true;
+  int64_t raw_ttl = 0;
+  if (!ParseInt64(cmd.args[4], &raw_ttl)) {
+    AppendError(out_resp, "ERR value is not an integer or out of range");
+    return false;
+  }
+  if (raw_ttl <= 0) {
+    AppendError(out_resp, "ERR invalid expire time in set");
+    return false;
+  }
+  if (EqualsIgnoreCase(cmd.args[3], "EX")) {
+    if (raw_ttl > std::numeric_limits<int64_t>::max() / 1000) {
+      AppendError(out_resp, "ERR invalid expire time in set");
+      return false;
+    }
+    opts->ttl_ms = raw_ttl * 1000;
+  } else {
+    opts->ttl_ms = raw_ttl;
+  }
+  return true;
+}
+
 }  // namespace
 
 CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
@@ -313,12 +336,6 @@ void CommandDispatcher::ExecuteLocal(const protocol::CommandArgs& cmd, std::stri
 }
 
 void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol::CommandArgs& cmd,
-                                         std::string* out_resp) {
-  if (!out_resp || cmd.args.size() < 2) return;
-  ExecuteSingleKey(storage, cmd, IdentifyCommandOp(cmd.args[0]), out_resp);
-}
-
-void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol::CommandArgs& cmd,
                                          CommandOp op, std::string* out_resp) {
   if (!out_resp || cmd.args.size() < 2) return;
   const std::string_view key = cmd.args[1];
@@ -340,26 +357,7 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
     }
     case CommandOp::kSet: {
       SetOptions opts;
-      if (cmd.args.size() == 5) {
-        int64_t raw_ttl = 0;
-        if (!ParseInt64(cmd.args[4], &raw_ttl)) {
-          AppendError(out_resp, "ERR value is not an integer or out of range");
-          return;
-        }
-        if (raw_ttl <= 0) {
-          AppendError(out_resp, "ERR invalid expire time in set");
-          return;
-        }
-        if (EqualsIgnoreCase(cmd.args[3], "EX")) {
-          if (raw_ttl > std::numeric_limits<int64_t>::max() / 1000) {
-            AppendError(out_resp, "ERR invalid expire time in set");
-            return;
-          }
-          opts.ttl_ms = raw_ttl * 1000;
-        } else {
-          opts.ttl_ms = raw_ttl;
-        }
-      }
+      if (!ParseSetOptions(cmd, &opts, out_resp)) return;
       StorageStatus s = storage.Set(key, cmd.args[2], opts);
       if (!s.ok()) {
         AppendStorageError(out_resp, s);
@@ -372,14 +370,15 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       int64_t added = 0;
       StorageStatus s = StorageStatus::Ok();
       if (cmd.args.size() == 4) {
-        s = storage.HSetSingle(key, cmd.args[2], cmd.args[3], &added);
+        const storage::FieldValueView fv{cmd.args[2], cmd.args[3]};
+        s = storage.HSet(key, &fv, 1, &added);
       } else {
-        std::vector<FieldValue> fields;
+        std::vector<storage::FieldValueView> fields;
         fields.reserve((cmd.args.size() - 2) / 2);
         for (size_t i = 2; i < cmd.args.size(); i += 2) {
-          fields.push_back({cmd.args[i], cmd.args[i + 1]});
+          fields.push_back(storage::FieldValueView{cmd.args[i], cmd.args[i + 1]});
         }
-        s = storage.HSet(key, fields, &added);
+        s = storage.HSet(key, fields.data(), fields.size(), &added);
       }
       if (!s.ok()) {
         AppendStorageError(out_resp, s);
@@ -406,10 +405,15 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       int64_t added = 0;
       StorageStatus s = StorageStatus::Ok();
       if (cmd.args.size() == 3) {
-        s = storage.SAddSingle(key, cmd.args[2], &added);
+        const std::string_view mem = cmd.args[2];
+        s = storage.SAdd(key, &mem, 1, &added);
       } else {
-        std::vector<std::string> members(cmd.args.begin() + 2, cmd.args.end());
-        s = storage.SAdd(key, members, &added);
+        std::vector<std::string_view> members;
+        members.reserve(cmd.args.size() - 2);
+        for (size_t i = 2; i < cmd.args.size(); ++i) {
+          members.emplace_back(cmd.args[i]);
+        }
+        s = storage.SAdd(key, members.data(), members.size(), &added);
       }
       if (!s.ok()) {
         AppendStorageError(out_resp, s);
@@ -671,6 +675,12 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
 void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
                                                    const std::vector<ShardBatchItem>& items) {
   const size_t n = items.size();
+  if (n == 1) {
+    if (items[0].cmd && items[0].out_resp) {
+      ExecuteSingleKey(storage, *items[0].cmd, items[0].op, items[0].out_resp);
+    }
+    return;
+  }
   size_t i = 0;
   while (i < n) {
     const CommandOp op = items[i].op;
@@ -758,26 +768,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
         const auto& cmd = *items[i + k].cmd;
         std::string* out = items[i + k].out_resp;
         SetOptions opts;
-        if (cmd.args.size() == 5) {
-          int64_t raw_ttl = 0;
-          if (!ParseInt64(cmd.args[4], &raw_ttl)) {
-            AppendError(out, "ERR value is not an integer or out of range");
-            continue;
-          }
-          if (raw_ttl <= 0) {
-            AppendError(out, "ERR invalid expire time in set");
-            continue;
-          }
-          if (EqualsIgnoreCase(cmd.args[3], "EX")) {
-            if (raw_ttl > std::numeric_limits<int64_t>::max() / 1000) {
-              AppendError(out, "ERR invalid expire time in set");
-              continue;
-            }
-            opts.ttl_ms = raw_ttl * 1000;
-          } else {
-            opts.ttl_ms = raw_ttl;
-          }
-        }
+        if (!ParseSetOptions(cmd, &opts, out)) continue;
         batch_items.push_back(storage::SetBatchItem{cmd.args[1], cmd.args[2], opts});
         item_map.push_back(i + k);
       }

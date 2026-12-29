@@ -12,13 +12,14 @@ namespace kvstore::storage {
 StorageStatus StorageEngine::Impl::SetWithExpireAtInternal(std::string_view key,
                                                            std::string_view value,
                                                            uint64_t expire_at_ms,
+                                                           uint64_t write_ts_ms,
                                                            WriteContext* ctx) {
   std::string encoded;
   EncodeStringValue(expire_at_ms, value, &encoded);
 
   rocksdb::WriteBatch batch;
   batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded);
-  return WriteBatchWithCompactSet(&batch, NowMs(ctx), ctx);
+  return WriteBatchWithCompactSet(&batch, write_ts_ms, ctx);
 }
 
 StorageStatus StorageEngine::Impl::IncrByInternal(std::string_view key, int64_t delta,
@@ -31,7 +32,7 @@ StorageStatus StorageEngine::Impl::IncrByInternal(std::string_view key, int64_t 
 
   Metadata meta;
   std::string raw;
-  StorageStatus s = ReadMetadataAt(key, now_ms, &meta, &raw);
+  StorageStatus s = ReadMetadata(key, &meta, &now_ms, &raw);
   if (s.ok()) {
     if (meta.type != KeyType::kString) return StorageStatus::WrongType();
     std::string_view payload;
@@ -98,16 +99,6 @@ StorageStatus StorageEngine::Get(std::string_view key, std::optional<std::string
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::GetForMGet(std::string_view key, std::optional<std::string>* value) {
-  // Delegates to Get() which acquires db_mu LockShared (no nested locking).
-  StorageStatus s = Get(key, value);
-  if (s.is_wrong_type()) {
-    value->reset();
-    return StorageStatus::Ok();
-  }
-  return s;
-}
-
 void StorageEngine::GetBatch(const std::vector<std::string_view>& keys,
                              std::vector<std::optional<std::string>>* values,
                              std::vector<StorageStatus>* statuses, bool nil_on_wrongtype) {
@@ -163,17 +154,17 @@ void StorageEngine::GetBatch(const std::vector<std::string_view>& keys,
 StorageStatus StorageEngine::Set(std::string_view key, std::string_view value,
                                  const SetOptions& opts) {
   auto lk = impl_->db_mu.LockShared();
+  const uint64_t now_ms = impl_->NowMs();
   uint64_t expire_ms = 0;
   if (opts.ttl_ms.has_value()) {
     constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-    const uint64_t now_ms = impl_->NowMs();
     if (*opts.ttl_ms <= 0 || now_ms >= kMaxExpireMs ||
         static_cast<uint64_t>(*opts.ttl_ms) > kMaxExpireMs - now_ms) {
       return StorageStatus::InvalidArgument("ERR invalid expire time in set");
     }
     expire_ms = now_ms + static_cast<uint64_t>(*opts.ttl_ms);
   }
-  return impl_->SetWithExpireAtInternal(key, value, expire_ms, nullptr);
+  return impl_->SetWithExpireAtInternal(key, value, expire_ms, now_ms, nullptr);
 }
 
 void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,

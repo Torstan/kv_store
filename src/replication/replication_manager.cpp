@@ -262,7 +262,13 @@ struct ReplicationManager::Impl {
   void RunFeedSession(FeedSession* sess) {
     struct FinishGuard {
       FeedSession* s;
-      ~FinishGuard() noexcept { s->finished.store(true, std::memory_order_release); }
+      ~FinishGuard() noexcept {
+        if (s->fd >= 0) {
+          ::close(s->fd);
+          s->fd = -1;
+        }
+        s->finished.store(true, std::memory_order_release);
+      }
     } finish_guard{sess};
 
     ConfigureReplicationSocket(sess->fd);
@@ -572,7 +578,12 @@ struct ReplicationManager::Impl {
           storage::WalOp op;
           if (!storage::DecodeWalOp(wf.payload, &op)) break;
 
-          if (wf.seq_end > slave_repl_offset.load(std::memory_order_acquire)) {
+          const uint64_t cur_offset = slave_repl_offset.load(std::memory_order_acquire);
+          if (wf.seq_end > cur_offset) {
+            if (wf.seq_start == 0 || wf.seq_start - 1 != cur_offset) {
+              force_full_sync = true;
+              break;
+            }
             storage::StorageStatus as = ApplyWalOpOnExecutor(op, active_master_id, wf.seq_end);
             if (!as.ok()) break;
             slave_repl_offset.store(wf.seq_end, std::memory_order_release);

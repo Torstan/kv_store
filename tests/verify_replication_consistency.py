@@ -296,7 +296,6 @@ def wait_replica_caught_up(
 @dataclass
 class WorkloadStats:
     write_ops: int = 0
-    write_errors: int = 0
     read_ops: int = 0
     readonly_checks: int = 0
     unexpected_errors: List[str] = field(default_factory=list)
@@ -439,12 +438,8 @@ def run_writer_worker(
                 # WRONGTYPE can legitimately occur on morph keys under concurrent writers
                 if "WRONGTYPE" not in str(e):
                     stats.add_error(f"writer-{worker_id} unexpected RespError: {e}")
-                    with stats.lock:
-                        stats.write_errors += 1
             except Exception as e:
                 stats.add_error(f"writer-{worker_id} transport error: {e}")
-                with stats.lock:
-                    stats.write_errors += 1
                 time.sleep(0.05)
                 try:
                     client.connect()
@@ -724,7 +719,7 @@ def main() -> int:
             t.join()
 
         # Wait for convergence on both replicas & cooldown for 1s short-TTL keys.
-        m_info1, r1_info = wait_replica_caught_up(m_port, r1_port)
+        _, r1_info = wait_replica_caught_up(m_port, r1_port)
         m_info2, r2_info = wait_replica_caught_up(m_port, r2_port)
         stop_readers.set()
         reader_thread.join()

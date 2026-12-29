@@ -13,11 +13,13 @@
 namespace kvstore::storage {
 
 StorageStatus StorageEngine::Impl::SAddInternal(std::string_view key,
-                                                const std::vector<std::string>& members,
-                                                int64_t* added_count, WriteContext* ctx) {
+                                                const std::string_view* members,
+                                                size_t member_count, int64_t* added_count,
+                                                WriteContext* ctx) {
   if (!added_count) return StorageStatus::InvalidArgument("added_count output is null");
   *added_count = 0;
-  if (members.empty()) return StorageStatus::Ok();
+  if (member_count == 0) return StorageStatus::Ok();
+  if (!members) return StorageStatus::InvalidArgument("members input is null");
 
   const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
@@ -27,7 +29,7 @@ StorageStatus StorageEngine::Impl::SAddInternal(std::string_view key,
   rocksdb::WriteBatch batch;
   int64_t added = 0;
   const bool existed_before = meta.size > 0;
-  if (members.size() == 1) {
+  if (member_count == 1) {
     const std::string subkey = EncodeSubKey(key, meta.version, members[0]);
     if (existed_before) {
       rocksdb::PinnableSlice existing;
@@ -39,8 +41,8 @@ StorageStatus StorageEngine::Impl::SAddInternal(std::string_view key,
     added = 1;
   } else {
     std::unordered_set<std::string_view> unique_members;
-    unique_members.reserve(members.size());
-    for (const auto& m : members) unique_members.insert(m);
+    unique_members.reserve(member_count);
+    for (size_t i = 0; i < member_count; ++i) unique_members.insert(members[i]);
 
     for (std::string_view member : unique_members) {
       std::string subkey = EncodeSubKey(key, meta.version, member);
@@ -64,12 +66,9 @@ StorageStatus StorageEngine::Impl::SAddInternal(std::string_view key,
   if (ctx && ctx->is_replica_apply) {
     s = CommitWriteBatch(&batch, {}, ctx);
   } else {
-    WalOp op;
-    op.type = WalOpType::kSAdd;
-    op.write_ts_ms = now_ms;
-    op.key.assign(key.data(), key.size());
-    op.items = members;
-    s = WriteBatchWithOp(&batch, op, ctx);
+    std::string encoded_op;
+    EncodeSAddWalOp(now_ms, key, members, member_count, &encoded_op);
+    s = CommitWriteBatch(&batch, encoded_op, nullptr);
   }
   if (!s.ok()) return s;
   *added_count = added;
@@ -85,7 +84,7 @@ StorageStatus StorageEngine::Impl::SRemInternal(std::string_view key,
 
   const uint64_t now_ms = NowMs(ctx);
   Metadata meta;
-  StorageStatus s = ReadCompoundForReadAt(key, KeyType::kSet, now_ms, &meta);
+  StorageStatus s = ReadCompoundForRead(key, KeyType::kSet, &meta, &now_ms);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -133,44 +132,18 @@ StorageStatus StorageEngine::Impl::SRemInternal(std::string_view key,
 
 StorageStatus StorageEngine::SAdd(std::string_view key, const std::vector<std::string>& members,
                                   int64_t* added_count) {
-  auto lk = impl_->db_mu.LockShared();
-  return impl_->SAddInternal(key, members, added_count, nullptr);
+  std::vector<std::string_view> views;
+  views.reserve(members.size());
+  for (const auto& m : members) {
+    views.emplace_back(m);
+  }
+  return SAdd(key, views.data(), views.size(), added_count);
 }
 
-StorageStatus StorageEngine::SAddSingle(std::string_view key, std::string_view member,
-                                        int64_t* added_count) {
-  if (!added_count) return StorageStatus::InvalidArgument("added_count output is null");
-  *added_count = 0;
-
+StorageStatus StorageEngine::SAdd(std::string_view key, const std::string_view* members,
+                                  size_t member_count, int64_t* added_count) {
   auto lk = impl_->db_mu.LockShared();
-  const uint64_t now_ms = impl_->NowMs();
-  Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForWriteAt(key, KeyType::kSet, now_ms, &meta);
-  if (!s.ok()) return s;
-
-  const bool existed_before = meta.size > 0;
-  const std::string subkey = EncodeSubKey(key, meta.version, member);
-  if (existed_before) {
-    rocksdb::PinnableSlice existing;
-    rocksdb::Status rs =
-        impl_->db->Get(rocksdb::ReadOptions(), impl_->default_cf, subkey, &existing);
-    if (rs.ok()) return StorageStatus::Ok();
-    if (!rs.IsNotFound()) return StorageStatus::IoError(rs.ToString());
-  }
-
-  rocksdb::WriteBatch batch;
-  batch.Put(impl_->default_cf, subkey, rocksdb::Slice());
-  meta.size += 1;
-  std::string encoded_meta;
-  meta.Encode(&encoded_meta);
-  batch.Put(impl_->metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
-
-  std::string encoded_op;
-  EncodeSAddWalOp(now_ms, key, &member, 1, &encoded_op);
-  s = impl_->CommitWriteBatch(&batch, encoded_op, nullptr);
-  if (!s.ok()) return s;
-  *added_count = 1;
-  return StorageStatus::Ok();
+  return impl_->SAddInternal(key, members, member_count, added_count, nullptr);
 }
 
 void StorageEngine::SAddBatch(const std::vector<SAddBatchItem>& items,
@@ -370,7 +343,7 @@ StorageStatus StorageEngine::SIsMember(std::string_view key, std::string_view me
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kSet, &meta);
+  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -394,57 +367,13 @@ void StorageEngine::SIsMemberBatch(
   if (n == 0) return;
 
   auto lk = impl_->db_mu.LockShared();
-  uint64_t now_ms = 0;
-  bool has_now = false;
-
-  std::vector<rocksdb::Slice> meta_slices;
-  meta_slices.reserve(n);
-  for (const auto& km : key_members) {
-    meta_slices.emplace_back(km.first.data(), km.first.size());
-  }
-  std::vector<rocksdb::PinnableSlice> meta_vals(n);
-  std::vector<rocksdb::Status> meta_rs(n);
-  impl_->db->MultiGet(rocksdb::ReadOptions(), impl_->metadata_cf, n, meta_slices.data(),
-                      meta_vals.data(), meta_rs.data(), /*sorted_input=*/false);
-
-  std::vector<std::string> subkeys;
   std::vector<size_t> sub_indices;
-  subkeys.reserve(n);
-  sub_indices.reserve(n);
+  std::vector<rocksdb::PinnableSlice> sub_vals;
+  std::vector<rocksdb::Status> sub_rs;
+  impl_->MultiGetCompoundSubkeys(KeyType::kSet, key_members, &sub_indices, &sub_vals, &sub_rs,
+                                 statuses);
 
-  for (size_t i = 0; i < n; ++i) {
-    if (meta_rs[i].IsNotFound()) continue;
-    if (!meta_rs[i].ok()) {
-      (*statuses)[i] = StorageStatus::IoError(meta_rs[i].ToString());
-      continue;
-    }
-    Metadata meta;
-    if (!Metadata::Decode(std::string_view(meta_vals[i].data(), meta_vals[i].size()), &meta)) {
-      (*statuses)[i] = StorageStatus::IoError("corrupted metadata record");
-      continue;
-    }
-    if (impl_->IsExpiredLazy(meta, &now_ms, &has_now)) continue;
-    if (meta.type != KeyType::kSet) {
-      (*statuses)[i] = StorageStatus::WrongType();
-      continue;
-    }
-    subkeys.push_back(EncodeSubKey(key_members[i].first, meta.version, key_members[i].second));
-    sub_indices.push_back(i);
-  }
-
-  if (subkeys.empty()) return;
-  const size_t m = subkeys.size();
-  std::vector<rocksdb::Slice> sub_slices;
-  sub_slices.reserve(m);
-  for (const auto& sk : subkeys) {
-    sub_slices.emplace_back(sk);
-  }
-  std::vector<rocksdb::PinnableSlice> sub_vals(m);
-  std::vector<rocksdb::Status> sub_rs(m);
-  impl_->db->MultiGet(rocksdb::ReadOptions(), impl_->default_cf, m, sub_slices.data(),
-                      sub_vals.data(), sub_rs.data(), /*sorted_input=*/false);
-
-  for (size_t j = 0; j < m; ++j) {
+  for (size_t j = 0; j < sub_indices.size(); ++j) {
     const size_t idx = sub_indices[j];
     if (sub_rs[j].IsNotFound()) continue;
     if (!sub_rs[j].ok()) {
@@ -461,7 +390,7 @@ StorageStatus StorageEngine::SMembers(std::string_view key, std::vector<std::str
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kSet, &meta);
+  StorageStatus s = impl_->ReadCompoundForRead(key, KeyType::kSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();

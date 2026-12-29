@@ -96,9 +96,6 @@ class CommandDispatcher {
   static void ExecuteLocal(const protocol::CommandArgs& cmd, std::string* out_resp);
 
   static void ExecuteSingleKey(storage::StorageEngine& storage, const protocol::CommandArgs& cmd,
-                               std::string* out_resp);
-
-  static void ExecuteSingleKey(storage::StorageEngine& storage, const protocol::CommandArgs& cmd,
                                CommandOp op, std::string* out_resp);
 
   static void ExecuteSingleKeyShardBatch(storage::StorageEngine& storage,

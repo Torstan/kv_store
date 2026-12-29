@@ -74,4 +74,4 @@ spec-diff-redis: all
 		--redis-image $(REDIS_DIFF_IMAGE) --steps $(REDIS_DIFF_STEPS)
 
 clean:
-	rm -rf build build-asan build-ubsan build-tsan
+	rm -rf $(BUILD_DIR) build-asan build-ubsan build-tsan
