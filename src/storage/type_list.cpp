@@ -143,7 +143,7 @@ StorageStatus StorageEngine::LRange(std::string_view key, int64_t start, int64_t
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kList, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kList, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();

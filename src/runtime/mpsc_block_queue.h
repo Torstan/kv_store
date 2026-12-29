@@ -26,7 +26,11 @@ template <typename T>
 class MpscBlockQueue {
  public:
   static constexpr size_t kBlockSize = 64;
+#if defined(__aarch64__) || defined(__arm64__)
+  static constexpr size_t kCacheLine = 128;
+#else
   static constexpr size_t kCacheLine = 64;
+#endif
 
   explicit MpscBlockQueue(size_t max_producers)
       : max_producers_(max_producers), producers_(max_producers) {

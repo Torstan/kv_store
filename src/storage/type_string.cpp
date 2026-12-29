@@ -86,7 +86,7 @@ StorageStatus StorageEngine::Get(std::string_view key, std::optional<std::string
   if (!Metadata::Decode(raw, &meta)) {
     return StorageStatus::IoError("corrupted metadata record");
   }
-  if (meta.IsExpired(impl_->NowMs())) return StorageStatus::Ok();
+  if (meta.expire_ms > 0 && meta.IsExpired(impl_->NowMs())) return StorageStatus::Ok();
   if (meta.type != KeyType::kString) return StorageStatus::WrongType();
 
   uint64_t expire_ms = 0;
@@ -118,7 +118,8 @@ void StorageEngine::GetBatch(const std::vector<std::string_view>& keys,
   if (n == 0) return;
 
   auto lk = impl_->db_mu.LockShared();
-  const uint64_t now_ms = impl_->NowMs();
+  uint64_t now_ms = 0;
+  bool has_now = false;
 
   std::vector<rocksdb::Slice> slices;
   slices.reserve(n);
@@ -142,7 +143,7 @@ void StorageEngine::GetBatch(const std::vector<std::string_view>& keys,
       (*statuses)[i] = StorageStatus::IoError("corrupted metadata record");
       continue;
     }
-    if (meta.IsExpired(now_ms)) continue;
+    if (impl_->IsExpiredLazy(meta, &now_ms, &has_now)) continue;
     if (meta.type != KeyType::kString) {
       if (!nil_on_wrongtype) {
         (*statuses)[i] = StorageStatus::WrongType();

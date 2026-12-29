@@ -89,7 +89,7 @@ StorageStatus StorageEngine::Exists(std::string_view key, bool* exists) {
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadMetadataLive(key, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -103,7 +103,7 @@ StorageStatus StorageEngine::Type(std::string_view key, KeyType* type) {
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadMetadataLive(key, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -139,7 +139,7 @@ StorageStatus StorageEngine::Ttl(std::string_view key, int64_t* ttl_seconds) {
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadMetadataAt(key, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadMetadataLive(key, &meta);
   if (s.is_not_found()) {
     *ttl_seconds = -2;
     return StorageStatus::Ok();

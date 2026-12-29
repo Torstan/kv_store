@@ -381,8 +381,14 @@ uint64_t StorageEngine::Impl::NextVersion() {
   return version_gen.Next(now_us);
 }
 
-StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t now_ms,
-                                                  Metadata* out, std::string* raw_out) const {
+StorageStatus StorageEngine::Impl::ReadMetadataInternal(std::string_view key,
+                                                        const uint64_t* fixed_now_ms, Metadata* out,
+                                                        std::string* raw_out) const {
+  auto expired = [&](const Metadata& meta) {
+    if (meta.expire_ms == 0) return false;
+    return meta.expire_ms <= (fixed_now_ms ? *fixed_now_ms : NowMs());
+  };
+
   if (!raw_out) {
     rocksdb::PinnableSlice pinned;
     rocksdb::Status s = db->Get(rocksdb::ReadOptions(), metadata_cf,
@@ -394,7 +400,7 @@ StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t
     if (!Metadata::Decode(std::string_view(pinned.data(), pinned.size()), &meta)) {
       return StorageStatus::IoError("corrupted metadata record");
     }
-    if (meta.IsExpired(now_ms)) {
+    if (expired(meta)) {
       return StorageStatus::NotFound();
     }
     if (out) *out = meta;
@@ -411,7 +417,7 @@ StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t
   if (!Metadata::Decode(raw, &meta)) {
     return StorageStatus::IoError("corrupted metadata record");
   }
-  if (meta.IsExpired(now_ms)) {
+  if (expired(meta)) {
     return StorageStatus::NotFound();
   }
   if (out) *out = meta;
@@ -419,10 +425,29 @@ StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t
   return StorageStatus::Ok();
 }
 
+StorageStatus StorageEngine::Impl::ReadMetadataAt(std::string_view key, uint64_t now_ms,
+                                                  Metadata* out, std::string* raw_out) const {
+  return ReadMetadataInternal(key, &now_ms, out, raw_out);
+}
+
+StorageStatus StorageEngine::Impl::ReadMetadataLive(std::string_view key, Metadata* out,
+                                                    std::string* raw_out) const {
+  return ReadMetadataInternal(key, nullptr, out, raw_out);
+}
+
 StorageStatus StorageEngine::Impl::ReadCompoundForReadAt(std::string_view key,
                                                          KeyType expected_type, uint64_t now_ms,
                                                          Metadata* out) const {
   StorageStatus s = ReadMetadataAt(key, now_ms, out);
+  if (!s.ok()) return s;
+  if (out->type != expected_type) return StorageStatus::WrongType();
+  return StorageStatus::Ok();
+}
+
+StorageStatus StorageEngine::Impl::ReadCompoundForReadLive(std::string_view key,
+                                                           KeyType expected_type,
+                                                           Metadata* out) const {
+  StorageStatus s = ReadMetadataLive(key, out);
   if (!s.ok()) return s;
   if (out->type != expected_type) return StorageStatus::WrongType();
   return StorageStatus::Ok();

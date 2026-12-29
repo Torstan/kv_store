@@ -37,6 +37,12 @@ namespace kvstore::server {
 
 namespace {
 
+#if defined(__aarch64__) || defined(__arm64__)
+constexpr size_t kServerCacheLine = 128;
+#else
+constexpr size_t kServerCacheLine = 64;
+#endif
+
 bool SetNonBlockAndCloexec(int fd) {
   const int fl = ::fcntl(fd, F_GETFL, 0);
   if (fl < 0) return false;
@@ -743,24 +749,29 @@ class IoWorker {
     }
   }
 
+  // Read-mostly immutable after initialization.
   size_t worker_id_{0};
   storage::StorageEngine& storage_;
   runtime::ShardExecutor& executor_;
   replication::ReplicationManager* replication_{nullptr};
   std::atomic<size_t>& active_conn_counter_;
   size_t max_connections_{4096};
-
   int wakeup_fds_[2]{-1, -1};
-  std::atomic<bool> wakeup_pending_{false};
+
+  // Cross-thread wakeup/stop atomics on dedicated cache line.
+  alignas(kServerCacheLine) std::atomic<bool> wakeup_pending_{false};
   std::atomic<bool> stopping_{false};
-  bool dispatcher_done_{false};
 
-  std::mutex incoming_mu_;
+  // Accept -> IoWorker handoff queue on dedicated cache line.
+  alignas(kServerCacheLine) std::mutex incoming_mu_;
   std::deque<int> incoming_fds_;
-  runtime::MpscBlockQueue<PendingRequest*> completions_;
 
-  // Single-thread owned by this IoWorker's thread:
-  co::ThreadWorker* thread_worker_{nullptr};
+  // Shard -> IoWorker completion queue.
+  alignas(kServerCacheLine) runtime::MpscBlockQueue<PendingRequest*> completions_;
+
+  // Single-thread owned by this IoWorker's thread.
+  alignas(kServerCacheLine) co::ThreadWorker* thread_worker_{nullptr};
+  bool dispatcher_done_{false};
   std::unordered_set<ConnHandle*> live_conns_;
   std::thread thread_;
 };

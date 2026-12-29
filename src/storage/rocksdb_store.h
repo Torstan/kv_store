@@ -19,6 +19,12 @@
 
 namespace kvstore::storage {
 
+#if defined(__aarch64__) || defined(__arm64__)
+inline constexpr size_t kStorageCacheLine = 128;
+#else
+inline constexpr size_t kStorageCacheLine = 64;
+#endif
+
 inline constexpr const char* kMetadataColumnFamily = "metadata";
 inline constexpr const char* kZSetScoreColumnFamily = "zset_score";
 inline constexpr const char* kReplicationColumnFamily = "replication";
@@ -64,7 +70,7 @@ class StripedSharedMutex {
   UniqueGuard LockUnique() { return UniqueGuard(*this); }
 
  private:
-  struct alignas(64) Stripe {
+  struct alignas(kStorageCacheLine) Stripe {
     mutable std::shared_mutex mu;
   };
 
@@ -99,12 +105,12 @@ struct StorageEngine::Impl {
   uint32_t metadata_cf_id{0};
   std::shared_ptr<ArchivedWalTrimmer> wal_trimmer;
   std::string self_repl_id;
-  VersionGenerator version_gen;
+  alignas(kStorageCacheLine) VersionGenerator version_gen;
   std::function<uint64_t()> clock_ms;
 
   // Monotonic sequence tracker + CV for lock-order-safe WAL waiter wakeup (never acquires db_mu
   // under write_mu). write_waiters avoids touching write_mu/CV when no replica is waiting.
-  alignas(64) mutable std::atomic<uint32_t> write_waiters{0};
+  alignas(kStorageCacheLine) mutable std::atomic<uint32_t> write_waiters{0};
   mutable std::mutex write_mu;
   mutable std::condition_variable write_cv;
   std::atomic<uint64_t> last_committed_seq{0};
@@ -119,10 +125,25 @@ struct StorageEngine::Impl {
   uint64_t NowMs(const WriteContext* ctx = nullptr) const;
   uint64_t NextVersion();
 
+  bool IsExpiredLazy(const Metadata& meta, uint64_t* cached_now_ms, bool* has_now) const {
+    if (meta.expire_ms == 0) return false;
+    if (!*has_now) {
+      *cached_now_ms = NowMs();
+      *has_now = true;
+    }
+    return meta.expire_ms <= *cached_now_ms;
+  }
+
+  StorageStatus ReadMetadataInternal(std::string_view key, const uint64_t* fixed_now_ms,
+                                     Metadata* out, std::string* raw_out = nullptr) const;
   StorageStatus ReadMetadataAt(std::string_view key, uint64_t now_ms, Metadata* out,
                                std::string* raw_out = nullptr) const;
+  StorageStatus ReadMetadataLive(std::string_view key, Metadata* out,
+                                 std::string* raw_out = nullptr) const;
   StorageStatus ReadCompoundForReadAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
                                       Metadata* out) const;
+  StorageStatus ReadCompoundForReadLive(std::string_view key, KeyType expected_type,
+                                        Metadata* out) const;
   StorageStatus ReadCompoundForWriteAt(std::string_view key, KeyType expected_type, uint64_t now_ms,
                                        Metadata* out);
 

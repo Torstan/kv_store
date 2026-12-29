@@ -370,7 +370,7 @@ StorageStatus StorageEngine::SIsMember(std::string_view key, std::string_view me
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kSet, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -394,7 +394,8 @@ void StorageEngine::SIsMemberBatch(
   if (n == 0) return;
 
   auto lk = impl_->db_mu.LockShared();
-  const uint64_t now_ms = impl_->NowMs();
+  uint64_t now_ms = 0;
+  bool has_now = false;
 
   std::vector<rocksdb::Slice> meta_slices;
   meta_slices.reserve(n);
@@ -422,7 +423,7 @@ void StorageEngine::SIsMemberBatch(
       (*statuses)[i] = StorageStatus::IoError("corrupted metadata record");
       continue;
     }
-    if (meta.IsExpired(now_ms)) continue;
+    if (impl_->IsExpiredLazy(meta, &now_ms, &has_now)) continue;
     if (meta.type != KeyType::kSet) {
       (*statuses)[i] = StorageStatus::WrongType();
       continue;
@@ -460,7 +461,7 @@ StorageStatus StorageEngine::SMembers(std::string_view key, std::vector<std::str
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kSet, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();

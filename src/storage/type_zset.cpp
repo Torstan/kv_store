@@ -90,10 +90,12 @@ StorageStatus StorageEngine::Impl::ZAddInternal(std::string_view key,
 
   if (!changed) return StorageStatus::Ok();
 
-  meta.size += static_cast<uint64_t>(added);
-  std::string encoded_meta;
-  meta.Encode(&encoded_meta);
-  batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+  if (!existed_before || added > 0) {
+    meta.size += static_cast<uint64_t>(added);
+    std::string encoded_meta;
+    meta.Encode(&encoded_meta);
+    batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+  }
 
   WalOp op;
   op.type = WalOpType::kZAdd;
@@ -188,7 +190,7 @@ StorageStatus StorageEngine::ZScore(std::string_view key, std::string_view membe
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kZSet, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kZSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
 
@@ -214,7 +216,7 @@ StorageStatus StorageEngine::ZRange(std::string_view key, int64_t start, int64_t
 
   auto lk = impl_->db_mu.LockShared();
   Metadata meta;
-  StorageStatus s = impl_->ReadCompoundForReadAt(key, KeyType::kZSet, impl_->NowMs(), &meta);
+  StorageStatus s = impl_->ReadCompoundForReadLive(key, KeyType::kZSet, &meta);
   if (s.is_not_found()) return StorageStatus::Ok();
   if (!s.ok()) return s;
   if (meta.size == 0) return StorageStatus::Ok();
