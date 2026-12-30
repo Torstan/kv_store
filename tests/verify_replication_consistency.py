@@ -457,7 +457,6 @@ def run_replica_reader_and_ro_probe(
     seed: int,
     stop_event: threading.Event,
     stats: WorkloadStats,
-    expect_readonly: bool = True,
 ) -> None:
     rng = random.Random(seed + 99991)
     client = RespClient("127.0.0.1", port, timeout=3.0)
@@ -482,7 +481,7 @@ def run_replica_reader_and_ro_probe(
                     client.cmd("SMEMBERS", rng.choice(ks["set"]))
                 elif pick == 5:
                     client.cmd("ZRANGE", rng.choice(ks["zset"]), "0", "-1", "WITHSCORES")
-                elif expect_readonly:
+                else:
                     # Probe that replica strictly rejects writes with -READONLY.
                     try:
                         client.cmd("SET", "ro_probe_forbidden", "1")
@@ -499,7 +498,7 @@ def run_replica_reader_and_ro_probe(
             except RespError as e:
                 if "WRONGTYPE" not in str(e):
                     stats.add_error(f"replica :{port} read RespError: {e}")
-            except Exception:
+            except (OSError, ConnectionError, TimeoutError):
                 # Replica may be killed during SIGKILL chaos phase; reconnect cleanly.
                 client.close()
                 time.sleep(0.05)
@@ -548,16 +547,23 @@ def verify_full_consistency(
 ) -> int:
     mismatches: List[str] = []
     live_keys = 0
+    short_ttl_set = set(short_ttl_keys)
+    checked_keys = set()
 
     with RespClient("127.0.0.1", primary_port, timeout=5.0) as pc, RespClient(
         "127.0.0.1", replica_port, timeout=5.0
     ) as rc:
         for k in keys:
+            checked_keys.add(k)
             p_type, p_val, p_ttl = fetch_key_snapshot(pc, k)
             r_type, r_val, r_ttl = fetch_key_snapshot(rc, k)
 
             if p_type != "none":
                 live_keys += 1
+
+            if k in short_ttl_set and (p_type != "none" or r_type != "none"):
+                mismatches.append(f"short_ttl key={k} did not expire cleanly on both nodes")
+                continue
 
             if p_type != r_type:
                 mismatches.append(f"key={k}: TYPE {primary_label}={p_type} vs {replica_label}={r_type}")
@@ -579,9 +585,9 @@ def verify_full_consistency(
                     f"{primary_label}={p_ttl} vs {replica_label}={r_ttl}"
                 )
 
-        # Ensure short-TTL keys are expired on both nodes after cooldown.
+        # Ensure any short-TTL key not listed in `keys` also expired on both nodes.
         for k in short_ttl_keys:
-            if pc.cmd("TYPE", k) != "none" or rc.cmd("TYPE", k) != "none":
+            if k not in checked_keys and (pc.cmd("TYPE", k) != "none" or rc.cmd("TYPE", k) != "none"):
                 mismatches.append(f"short_ttl key={k} did not expire cleanly on both nodes")
 
     if mismatches:
@@ -691,7 +697,7 @@ def main() -> int:
         ]
         reader_thread = threading.Thread(
             target=run_replica_reader_and_ro_probe,
-            args=(r1_port, ks, args.seed, stop_readers, stats, True),
+            args=(r1_port, ks, args.seed, stop_readers, stats),
             daemon=True,
         )
         bg_threads.extend(writer_threads)

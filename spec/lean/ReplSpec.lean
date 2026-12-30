@@ -47,6 +47,7 @@ structure ReplicaView (State : Type) where
   minVersion        : Nat
   state             : State
   syncMode          : SyncMode
+  forceFullSync     : Bool
   deriving Repr, DecidableEq
 
 structure SystemState (State : Type) where
@@ -72,7 +73,8 @@ def initState {State : Type} (emptyState : State) (masterId replicaId : String) 
         appliedSeq := 0
         minVersion := 0
         state := emptyState
-        syncMode := .disconnected } }
+        syncMode := .disconnected
+        forceFullSync := false } }
 
 /-- External observable invariant of the D005 replication contract:
     1. Sequence 0 on the master always corresponds to `emptyState`.
@@ -114,7 +116,6 @@ inductive Event (State : Type) where
   | clientWriteAttempt
   | promoteToMaster (newReplId : String)
   | reattachAsReplica
-  | dropOrIgnore
   deriving Repr, DecidableEq
 
 /-- Exact external transition relation modeling valid protocol paths, WAL eviction,
@@ -139,10 +140,11 @@ inductive Step {State : Type} : SystemState State → Event State → SystemStat
       Step st (.masterTrimWal newFloor)
         { st with master := { st.master with walFloor := newFloor } }
   | psyncContinue (st : SystemState State)
-      (hRole : st.replica.role = .replica)
-      (hId   : st.replica.persistedMasterId = some st.master.replId)
-      (hWal  : st.master.walFloor ≤ st.replica.appliedSeq + 1)
-      (hLe   : st.replica.appliedSeq + 1 ≤ st.master.latestSeq + 1) :
+      (hRole    : st.replica.role = .replica)
+      (hId      : st.replica.persistedMasterId = some st.master.replId)
+      (hNoForce : st.replica.forceFullSync = false)
+      (hWal     : st.master.walFloor ≤ st.replica.appliedSeq + 1)
+      (hLe      : st.replica.appliedSeq + 1 ≤ st.master.latestSeq + 1) :
       Step st .psyncContinue
         { st with replica := { st.replica with syncMode := .online } }
   | psyncFullSync (st : SystemState State) (ckptSeq : Nat) (ckptState : State) (ckptMaxVer : Nat)
@@ -158,7 +160,8 @@ inductive Step {State : Type} : SystemState State → Event State → SystemStat
               appliedSeq := ckptSeq
               minVersion := max st.replica.minVersion ckptMaxVer
               state := ckptState
-              syncMode := .online } }
+              syncMode := .online
+              forceFullSync := false } }
   | recvWalOpApply (st : SystemState State) (seqStart seqEnd : Nat)
       (postState : State) (postMaxVer : Nat)
       (hOnline : st.replica.syncMode = .online)
@@ -182,7 +185,7 @@ inductive Step {State : Type} : SystemState State → Event State → SystemStat
   | recvWalGapOrCorrupt (st : SystemState State)
       (hRole : st.replica.role = .replica) :
       Step st .recvWalGapOrCorrupt
-        { st with replica := { st.replica with syncMode := .disconnected } }
+        { st with replica := { st.replica with syncMode := .disconnected, forceFullSync := true } }
   | replicaCrashRestart (st : SystemState State) :
       Step st .replicaCrashRestart
         { st with replica := { st.replica with syncMode := .disconnected } }
@@ -199,7 +202,8 @@ inductive Step {State : Type} : SystemState State → Event State → SystemStat
               role := .master
               selfReplId := newReplId
               persistedMasterId := none
-              syncMode := .disconnected } }
+              syncMode := .disconnected
+              forceFullSync := false } }
   | reattachAsReplica (st : SystemState State)
       (hRole : st.replica.role = .master) :
       Step st .reattachAsReplica
@@ -208,9 +212,8 @@ inductive Step {State : Type} : SystemState State → Event State → SystemStat
             { st.replica with
               role := .replica
               persistedMasterId := none
-              syncMode := .disconnected } }
-  | dropOrIgnore (st : SystemState State) :
-      Step st .dropOrIgnore st
+              syncMode := .disconnected
+              forceFullSync := false } }
 
 /-- Multi-step reachability (reflexive-transitive closure of `Step`). -/
 inductive Reachable {State : Type} (emptyState : State) (masterId replicaId : String) :
@@ -255,7 +258,7 @@ theorem step_preserves_invariant {State : Type} {st st' : SystemState State} {ev
       · simp [hSeq, hVer]
   | masterTrimWal newFloor hGe hLe =>
     refine ⟨hZero, ⟨Nat.le_trans hWalGe hGe, hLe⟩, hMono, hSync, hOnline, hMasterDisc⟩
-  | psyncContinue hRole hId _ _ =>
+  | psyncContinue hRole hId _ _ _ =>
     refine ⟨hZero, ⟨hWalGe, hWalLe⟩, hMono, hSync, ?_, ?_⟩
     · intro _; exact ⟨hRole, hId⟩
     · intro hM; rw [hRole] at hM; cases hM
@@ -295,8 +298,6 @@ theorem step_preserves_invariant {State : Type} {st st' : SystemState State} {ev
     · intro hId; simp at hId
     · intro hOn; simp at hOn
     · intro hM; simp at hM
-  | dropOrIgnore =>
-    exact ⟨hZero, ⟨hWalGe, hWalLe⟩, hMono, hSync, hOnline, hMasterDisc⟩
 
 /-- Theorem 1 (Multi-Step Reachability Prefix & Version Safety):
     Across ANY finite sequence of master writes, WAL trims/evictions, full syncs,
@@ -336,10 +337,11 @@ theorem crash_and_duplicate_idempotence {State : Type}
   cases hDup
   exact ⟨rfl, rfl⟩
 
-/-- Theorem 4 (WAL Eviction & Gap Safety):
+/-- Theorem 4 (WAL Eviction & Gap Safety + Forced Full-Sync Fallback):
     Even when the master trims all archived WALs (`walFloor = latestSeq + 1`) and
     signals a WAL gap/corrupt frame, the replica never advances `appliedSeq` across
-    a missing sequence and preserves `contractInvariant`. -/
+    a missing sequence, sets `forceFullSync = true` (blocking any immediate `+CONTINUE`),
+    and preserves `contractInvariant`. -/
 theorem wal_eviction_and_gap_safety {State : Type}
     (emptyState : State) (masterId replicaId : String) (st : SystemState State)
     (hReach : Reachable emptyState masterId replicaId st)
@@ -350,7 +352,9 @@ theorem wal_eviction_and_gap_safety {State : Type}
       st'.master.walFloor = st.master.latestSeq + 1 ∧
       st'.replica.appliedSeq = st.replica.appliedSeq ∧
       st'.replica.state = st.replica.state ∧
-      st'.replica.syncMode = .disconnected := by
+      st'.replica.syncMode = .disconnected ∧
+      st'.replica.forceFullSync = true ∧
+      ∀ st'', ¬ Step st' .psyncContinue st'' := by
   have hInv := reachable_prefix_and_version_safety emptyState masterId replicaId st hReach
   rcases hInv with ⟨_, ⟨_, hWalLe⟩, _, _, _, _⟩
   let st1 : SystemState State :=
@@ -359,12 +363,16 @@ theorem wal_eviction_and_gap_safety {State : Type}
     Step.masterTrimWal st (st.master.latestSeq + 1) hWalLe (Nat.le_refl _)
   have hR1 : Reachable emptyState masterId replicaId st1 := Reachable.step hReach hStep1
   let st2 : SystemState State :=
-    { st1 with replica := { st1.replica with syncMode := .disconnected } }
+    { st1 with replica := { st1.replica with syncMode := .disconnected, forceFullSync := true } }
   have hStep2 : Step st1 .recvWalGapOrCorrupt st2 :=
     Step.recvWalGapOrCorrupt st1 hRole
   have hR2 : Reachable emptyState masterId replicaId st2 := Reachable.step hR1 hStep2
-  exact ⟨st2, hR2, reachable_prefix_and_version_safety emptyState masterId replicaId st2 hR2,
-    rfl, rfl, rfl, rfl⟩
+  refine ⟨st2, hR2, reachable_prefix_and_version_safety emptyState masterId replicaId st2 hR2,
+    rfl, rfl, rfl, rfl, rfl, ?_⟩
+  intro st'' hCont
+  cases hCont with
+  | psyncContinue _ _ hNoForce _ _ =>
+    simp [st2] at hNoForce
 
 /-- Theorem 5 (Checkpoint Full-Sync Convergence Liveness):
     From ANY reachable state `st` (even after total WAL eviction, crashes, gaps, or
@@ -396,7 +404,8 @@ theorem checkpoint_convergence_liveness {State : Type}
             { st.replica with
               role := .replica
               persistedMasterId := none
-              syncMode := .disconnected } }
+              syncMode := .disconnected
+              forceFullSync := false } }
       exact ⟨st0, Reachable.step hReach (Step.reattachAsReplica st hR), rfl, rfl⟩
   rcases hRoleStep with ⟨st0, hR0, hM0, hRole0⟩
   let seq := st0.master.latestSeq
@@ -410,7 +419,8 @@ theorem checkpoint_convergence_liveness {State : Type}
           appliedSeq := seq
           minVersion := max st0.replica.minVersion snapVer
           state := snapState
-          syncMode := .online } }
+          syncMode := .online
+          forceFullSync := false } }
   have hStep1 : Step st0 (.psyncFullSync seq snapState snapVer) st1 :=
     Step.psyncFullSync st0 seq snapState snapVer hRole0 (Nat.le_refl seq) rfl rfl
   have hR1 : Reachable emptyState masterId replicaId st1 := Reachable.step hR0 hStep1
@@ -450,7 +460,8 @@ theorem promotion_preserves_prefix_and_version_floor {State : Type}
           role := .master
           selfReplId := newId
           persistedMasterId := none
-          syncMode := .disconnected } }
+          syncMode := .disconnected
+          forceFullSync := false } }
   have hStep : Step st (.promoteToMaster newId) st' :=
     Step.promoteToMaster st newId hRole hFresh
   refine ⟨st', Reachable.step hReach hStep, rfl, rfl, hFresh, hSt, ?_⟩

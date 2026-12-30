@@ -308,4 +308,15 @@ bool ParseCanonicalInt64(std::string_view s, int64_t* out) noexcept {
   return true;
 }
 
+bool ParseStrictUint64(std::string_view s, uint64_t* out) noexcept {
+  if (s.empty() || !out) return false;
+  uint64_t v = 0;
+  const char* begin = s.data();
+  const char* end = begin + s.size();
+  auto res = std::from_chars(begin, end, v);
+  if (res.ec != std::errc{} || res.ptr != end) return false;
+  *out = v;
+  return true;
+}
+
 }  // namespace kvstore::storage

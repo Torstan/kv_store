@@ -2,9 +2,11 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "replication/repl_protocol.h"
 #include "storage/encoding.h"
@@ -279,6 +281,26 @@ KV_TEST(U64ResyncAndCrlfLineFrameBoundaries) {
     ASSERT_TRUE(SendAll(sp.fds[0], over.data(), over.size(), cancel));
     std::string line;
     EXPECT_FALSE(RecvLineCrlf(sp.fds[1], &line, 8, cancel));
+  }
+
+  // RecvLineCrlf enforces a single total deadline rather than resetting timeout_ms per byte.
+  {
+    SocketPair sp;
+    ASSERT_TRUE(sp.Open());
+    std::atomic<bool> stop_writer{false};
+    const std::string slow_line = "+SLOW_DRIP\r\n";
+    std::thread writer([&]() {
+      for (char ch : slow_line) {
+        if (stop_writer.load(std::memory_order_acquire)) break;
+        if (!SendAll(sp.fds[0], &ch, 1, stop_writer, 200)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+      }
+    });
+    std::string line;
+    const bool ok = RecvLineCrlf(sp.fds[1], &line, 64, cancel, /*timeout_ms=*/120);
+    stop_writer.store(true, std::memory_order_release);
+    writer.join();
+    EXPECT_FALSE(ok);
   }
 }
 

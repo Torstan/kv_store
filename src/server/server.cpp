@@ -9,9 +9,7 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <cctype>
 #include <cerrno>
-#include <charconv>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -36,12 +34,6 @@
 namespace kvstore::server {
 
 namespace {
-
-#if defined(__aarch64__) || defined(__arm64__)
-constexpr size_t kServerCacheLine = 128;
-#else
-constexpr size_t kServerCacheLine = 64;
-#endif
 
 bool SetNonBlockAndCloexec(int fd) {
   const int fl = ::fcntl(fd, F_GETFL, 0);
@@ -134,25 +126,7 @@ struct PendingRequest {
   size_t remaining{0};
 };
 
-bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::toupper(static_cast<unsigned char>(a[i])) !=
-        std::toupper(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool ParseUint64Strict(std::string_view s, uint64_t* out) {
-  if (s.empty() || !out) return false;
-  uint64_t v = 0;
-  auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-  if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
-  *out = v;
-  return true;
-}
+constexpr size_t kServerCacheLine = runtime::MpscBlockQueue<PendingRequest*>::kCacheLine;
 
 std::string GetPeerIp(int fd) {
   sockaddr_in peer{};
@@ -379,9 +353,7 @@ class IoWorker {
     }
     switch (op) {
       case command::CommandOp::kInfo:
-        if (cmd.args.size() == 1 || EqualsIgnoreCaseAscii(cmd.args[1], "replication") ||
-            EqualsIgnoreCaseAscii(cmd.args[1], "all") ||
-            EqualsIgnoreCaseAscii(cmd.args[1], "default")) {
+        if (command::CommandDispatcher::WantsInfoReplication(cmd)) {
           protocol::RespEncoder::AppendBulkString(out_buf, replication_->FormatInfoReplication());
         } else {
           protocol::RespEncoder::AppendBulkString(out_buf, "");
@@ -391,21 +363,15 @@ class IoWorker {
         replication_->FormatRoleReply(out_buf);
         return;
       case command::CommandOp::kReplicaOf: {
-        if (EqualsIgnoreCaseAscii(cmd.args[1], "NO") && EqualsIgnoreCaseAscii(cmd.args[2], "ONE")) {
-          auto s = replication_->PromoteToMaster();
-          if (!s.ok()) {
-            protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
-          } else {
-            protocol::RespEncoder::AppendSimpleString(out_buf, "OK");
-          }
+        // TODO(replication): Offload ReplicaOf / PromoteToMaster onto a dedicated control thread
+        // if hot topology switching must not stall sibling connections sharing this IoWorker
+        // (currently joins FeedSession / replica threads and calls ResetReplId synchronously).
+        command::ReplicaOfTarget target;
+        if (!command::CommandDispatcher::ParseReplicaOfArgs(cmd, &target, out_buf)) {
           return;
         }
-        uint64_t port = 0;
-        if (!ParseUint64Strict(cmd.args[2], &port) || port == 0 || port > 65535) {
-          protocol::RespEncoder::AppendError(out_buf, "ERR invalid master port");
-          return;
-        }
-        auto s = replication_->ReplicaOf(cmd.args[1], static_cast<uint16_t>(port));
+        auto s = target.promote_to_master ? replication_->PromoteToMaster()
+                                          : replication_->ReplicaOf(target.host, target.port);
         if (!s.ok()) {
           protocol::RespEncoder::AppendError(out_buf, "ERR " + s.message);
         } else {
@@ -453,7 +419,7 @@ class IoWorker {
       const size_t shard = entry.first;
       const command::MultiKeyShardInput* input_ptr = &entry.second;
       command::MultiKeyShardOutput* output_ptr = &outputs[out_idx++];
-      const auto multi_op = route.multi_op;
+      const auto multi_op = route.op;
       if (!executor_.Submit(worker_id_, shard,
                             [this, shard, multi_op, input_ptr, output_ptr, &req]() {
                               command::CommandDispatcher::ExecuteMultiKeyShard(
@@ -467,7 +433,7 @@ class IoWorker {
     while (req.remaining > 0) {
       reply_cond.Timedwait(-1);
     }
-    command::CommandDispatcher::MergeMultiKeyResults(route.multi_op, cmd.args.size() - 1, outputs,
+    command::CommandDispatcher::MergeMultiKeyResults(route.op, cmd.args.size() - 1, outputs,
                                                      out_buf);
   }
 
@@ -618,12 +584,8 @@ class IoWorker {
                 ++idx;
                 continue;
               }
-              uint64_t next_seq = 0;
-              uint64_t slave_port = 0;
-              if (!ParseUint64Strict(cmd.args[2], &next_seq) ||
-                  (cmd.args.size() == 4 &&
-                   (!ParseUint64Strict(cmd.args[3], &slave_port) || slave_port > 65535))) {
-                protocol::RespEncoder::AppendError(&out_buf, "ERR invalid PSYNC arguments");
+              command::PsyncArgs psync_args;
+              if (!command::CommandDispatcher::ParsePsyncArgs(cmd, &psync_args, &out_buf)) {
                 ++idx;
                 continue;
               }
@@ -631,9 +593,9 @@ class IoWorker {
               std::string peer_ip = GetPeerIp(fd);
               // Detach fd from libco reactor before transferring socket ownership to FeedSession.
               handle.watcher.detach();
-              if (replication_->AcceptReplicaConnection(fd, std::move(peer_ip), cmd.args[1],
-                                                        next_seq, static_cast<uint16_t>(slave_port),
-                                                        &handoff_err)) {
+              if (replication_->AcceptReplicaConnection(
+                      fd, std::move(peer_ip), std::move(psync_args.repl_id), psync_args.next_seq,
+                      psync_args.slave_port, &handoff_err)) {
                 handed_off = true;
                 break;
               }

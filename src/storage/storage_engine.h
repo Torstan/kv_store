@@ -16,7 +16,6 @@ namespace kvstore::storage {
 
 struct StorageOptions {
   std::string db_path;
-  bool create_if_missing{true};
   // Optional wall-clock source in milliseconds (primarily for deterministic TTL tests).
   // When empty, StorageEngine uses system_clock.
   std::function<uint64_t()> clock_ms;
@@ -124,8 +123,6 @@ class StorageEngine {
   StorageStatus IncrBy(std::string_view key, int64_t delta, int64_t* new_value);
 
   // --- Hash (4 core ops) ---
-  StorageStatus HSet(std::string_view key, const std::vector<FieldValue>& fields,
-                     int64_t* added_count);
   StorageStatus HSet(std::string_view key, const FieldValueView* fields, size_t field_count,
                      int64_t* added_count);
   void HSetBatch(const std::vector<HSetBatchItem>& items, std::vector<int64_t>* added_counts,
@@ -149,8 +146,6 @@ class StorageEngine {
                        std::vector<std::string>* out);
 
   // --- Set (4 core ops) ---
-  StorageStatus SAdd(std::string_view key, const std::vector<std::string>& members,
-                     int64_t* added_count);
   StorageStatus SAdd(std::string_view key, const std::string_view* members, size_t member_count,
                      int64_t* added_count);
   void SAddBatch(const std::vector<SAddBatchItem>& items, std::vector<int64_t>* added_counts,
@@ -173,7 +168,7 @@ class StorageEngine {
 
   // --- Replication & Maintenance ---
   std::string ReplId() const;
-  StorageStatus ResetReplId(std::string* new_id = nullptr);
+  StorageStatus ResetReplId();
   uint64_t LatestSequenceNumber() const;
   StorageStatus GetReplicaState(ReplicaPersistState* out) const;
   StorageStatus ApplyReplicatedOp(const WalOp& op, std::string_view master_repl_id,

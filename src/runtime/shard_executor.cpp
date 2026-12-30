@@ -104,8 +104,4 @@ bool ShardExecutor::Submit(size_t producer_id, size_t shard_id, ShardTask task) 
   return impl_->shards[shard_id]->queue.Enqueue(producer_id, std::move(task));
 }
 
-bool ShardExecutor::SubmitForKey(size_t producer_id, std::string_view key, ShardTask task) {
-  return Submit(producer_id, ShardForKey(key), std::move(task));
-}
-
 }  // namespace kvstore::runtime

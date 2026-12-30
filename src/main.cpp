@@ -1,6 +1,6 @@
-#include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -10,6 +10,7 @@
 #include "replication/replication_manager.h"
 #include "runtime/shard_executor.h"
 #include "server/server.h"
+#include "storage/encoding.h"
 #include "storage/storage_engine.h"
 
 namespace {
@@ -34,14 +35,8 @@ void PrintUsage(const char* prog) {
       << "  --help                      Show this help message\n";
 }
 
-bool ParseUnsigned(const char* s, size_t* out) {
-  if (!s || *s == '\0' || !out) return false;
-  std::string_view sv(s);
-  size_t v = 0;
-  auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-  if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size()) return false;
-  *out = v;
-  return true;
+bool ParseUnsigned(const char* s, uint64_t* out) {
+  return s != nullptr && kvstore::storage::ParseStrictUint64(s, out);
 }
 
 }  // namespace
@@ -71,7 +66,7 @@ int RunMain(int argc, char* argv[]) {
         return 1;
       }
       replica_host = argv[++i];
-      size_t p = 0;
+      uint64_t p = 0;
       if (!ParseUnsigned(argv[++i], &p) || p == 0 || p > 65535) {
         std::cerr << "Invalid --replicaof port: " << argv[i] << "\n";
         return 1;
@@ -88,7 +83,7 @@ int RunMain(int argc, char* argv[]) {
     if (arg == "--host") {
       server_cfg.host = val;
     } else if (arg == "--port") {
-      size_t p = 0;
+      uint64_t p = 0;
       if (!ParseUnsigned(val, &p) || p > 65535) {
         std::cerr << "Invalid --port: " << val << "\n";
         return 1;
@@ -97,35 +92,35 @@ int RunMain(int argc, char* argv[]) {
     } else if (arg == "--db-path") {
       storage_opts.db_path = val;
     } else if (arg == "--io-threads") {
-      size_t n = 0;
+      uint64_t n = 0;
       if (!ParseUnsigned(val, &n) || n == 0) {
         std::cerr << "Invalid --io-threads: " << val << "\n";
         return 1;
       }
-      server_cfg.io_threads = n;
+      server_cfg.io_threads = static_cast<size_t>(n);
     } else if (arg == "--rocksdb-threads") {
-      size_t n = 0;
+      uint64_t n = 0;
       if (!ParseUnsigned(val, &n) || n == 0) {
         std::cerr << "Invalid --rocksdb-threads: " << val << "\n";
         return 1;
       }
-      rocksdb_threads = n;
+      rocksdb_threads = static_cast<size_t>(n);
     } else if (arg == "--wal-ttl-seconds") {
-      size_t v = 0;
+      uint64_t v = 0;
       if (!ParseUnsigned(val, &v)) {
         std::cerr << "Invalid --wal-ttl-seconds: " << val << "\n";
         return 1;
       }
       storage_opts.wal_ttl_seconds = v;
     } else if (arg == "--wal-size-limit-mb") {
-      size_t v = 0;
+      uint64_t v = 0;
       if (!ParseUnsigned(val, &v)) {
         std::cerr << "Invalid --wal-size-limit-mb: " << val << "\n";
         return 1;
       }
       storage_opts.wal_size_limit_mb = v;
     } else if (arg == "--block-cache-mb") {
-      size_t v = 0;
+      uint64_t v = 0;
       if (!ParseUnsigned(val, &v)) {
         std::cerr << "Invalid --block-cache-mb: " << val << "\n";
         return 1;

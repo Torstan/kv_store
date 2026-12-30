@@ -76,6 +76,7 @@ StorageStatus StorageEngine::Get(std::string_view key, std::optional<std::string
   value->reset();
 
   auto lk = impl_->db_mu.LockShared();
+  if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
   rocksdb::PinnableSlice pinned;
   rocksdb::Status rs = impl_->db->Get(rocksdb::ReadOptions(), impl_->metadata_cf,
                                       rocksdb::Slice(key.data(), key.size()), &pinned);
@@ -109,6 +110,10 @@ void StorageEngine::GetBatch(const std::vector<std::string_view>& keys,
   if (n == 0) return;
 
   auto lk = impl_->db_mu.LockShared();
+  if (!impl_->db) {
+    statuses->assign(n, StorageStatus::IoError("storage engine is closed"));
+    return;
+  }
   uint64_t now_ms = 0;
   bool has_now = false;
 
@@ -175,6 +180,10 @@ void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
   if (n == 0) return;
 
   auto lk = impl_->db_mu.LockShared();
+  if (!impl_->db) {
+    statuses->assign(n, StorageStatus::IoError("storage engine is closed"));
+    return;
+  }
   const uint64_t now_ms = impl_->NowMs();
   constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 

@@ -3,7 +3,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "rocksdb/iterator.h"
@@ -89,71 +88,6 @@ StorageStatus StorageEngine::Impl::HSetInternal(std::string_view key, const Fiel
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::Impl::HDelInternal(std::string_view key,
-                                                const std::vector<std::string>& fields,
-                                                int64_t* removed_count, WriteContext* ctx) {
-  if (!removed_count) return StorageStatus::InvalidArgument("removed_count output is null");
-  *removed_count = 0;
-  if (fields.empty()) return StorageStatus::Ok();
-
-  const uint64_t now_ms = NowMs(ctx);
-  Metadata meta;
-  StorageStatus s = ReadCompoundForRead(key, KeyType::kHash, &meta, &now_ms);
-  if (s.is_not_found()) return StorageStatus::Ok();
-  if (!s.ok()) return s;
-
-  std::unordered_set<std::string_view> unique_fields;
-  unique_fields.reserve(fields.size());
-  for (const auto& f : fields) unique_fields.insert(f);
-
-  rocksdb::WriteBatch batch;
-  int64_t removed = 0;
-  for (std::string_view field : unique_fields) {
-    std::string subkey = EncodeSubKey(key, meta.version, field);
-    std::string existing;
-    rocksdb::Status rs = db->Get(rocksdb::ReadOptions(), default_cf, subkey, &existing);
-    if (rs.ok()) {
-      batch.Delete(default_cf, subkey);
-      ++removed;
-    } else if (!rs.IsNotFound()) {
-      return StorageStatus::IoError(rs.ToString());
-    }
-  }
-
-  if (removed == 0) return StorageStatus::Ok();
-
-  meta.size = (meta.size > static_cast<uint64_t>(removed))
-                  ? (meta.size - static_cast<uint64_t>(removed))
-                  : 0;
-  if (meta.size == 0) {
-    batch.Delete(metadata_cf, rocksdb::Slice(key.data(), key.size()));
-  } else {
-    std::string encoded_meta;
-    meta.Encode(&encoded_meta);
-    batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
-  }
-
-  WalOp op;
-  op.type = WalOpType::kHDel;
-  op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
-  op.items = fields;
-  s = WriteBatchWithOp(&batch, op, ctx);
-  if (!s.ok()) return s;
-  *removed_count = removed;
-  return StorageStatus::Ok();
-}
-
-StorageStatus StorageEngine::HSet(std::string_view key, const std::vector<FieldValue>& fields,
-                                  int64_t* added_count) {
-  std::vector<FieldValueView> views;
-  views.reserve(fields.size());
-  for (const auto& fv : fields) {
-    views.push_back(FieldValueView{fv.field, fv.value});
-  }
-  return HSet(key, views.data(), views.size(), added_count);
-}
-
 StorageStatus StorageEngine::HSet(std::string_view key, const FieldValueView* fields,
                                   size_t field_count, int64_t* added_count) {
   auto lk = impl_->db_mu.LockShared();
@@ -192,31 +126,22 @@ void StorageEngine::HSetBatch(const std::vector<HSetBatchItem>& items,
       continue;
     }
 
-    // Build maximal contiguous run of distinct non-empty-field keys.
-    size_t run_end = pos + 1;
-    while (run_end < n && items[run_end].field_count > 0) {
-      bool dup = false;
-      for (size_t j = pos; j < run_end; ++j) {
-        if (items[j].key == items[run_end].key) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup) break;
-      ++run_end;
-    }
-
+    const size_t run_end = FindDistinctKeyRunEnd(
+        items, pos, [](const HSetBatchItem& it) { return it.field_count > 0; });
     const size_t m = run_end - pos;
     std::vector<rocksdb::Slice> meta_slices;
+    std::vector<size_t> item_indices;
     meta_slices.reserve(m);
+    item_indices.reserve(m);
     for (size_t i = 0; i < m; ++i) {
       const auto k = items[pos + i].key;
       meta_slices.emplace_back(k.data(), k.size());
+      item_indices.push_back(pos + i);
     }
-    std::vector<rocksdb::PinnableSlice> meta_vals(m);
-    std::vector<rocksdb::Status> meta_rs(m);
-    impl_->db->MultiGet(rocksdb::ReadOptions(), impl_->metadata_cf, m, meta_slices.data(),
-                        meta_vals.data(), meta_rs.data(), /*sorted_input=*/false);
+
+    std::vector<CompoundWriteMeta> write_metas;
+    impl_->MultiGetCompoundMetaForWrite(KeyType::kHash, now_ms, meta_slices, item_indices,
+                                        &write_metas, statuses);
 
     std::vector<RunEntry> entries(m);
     std::vector<rocksdb::Slice> probe_slices;
@@ -226,37 +151,12 @@ void StorageEngine::HSetBatch(const std::vector<HSetBatchItem>& items,
 
     for (size_t i = 0; i < m; ++i) {
       RunEntry& e = entries[i];
-      e.item_idx = pos + i;
+      e.item_idx = item_indices[i];
+      e.meta = write_metas[i].meta;
+      e.existed_before = write_metas[i].existed_before;
+      e.ok = write_metas[i].ok;
+      if (!e.ok) continue;
       const auto& item = items[e.item_idx];
-
-      if (meta_rs[i].IsNotFound()) {
-        e.meta.type = KeyType::kHash;
-        e.meta.version = impl_->NextVersion();
-        e.existed_before = false;
-      } else if (!meta_rs[i].ok()) {
-        (*statuses)[e.item_idx] = StorageStatus::IoError(meta_rs[i].ToString());
-        e.ok = false;
-        continue;
-      } else {
-        if (!Metadata::Decode(std::string_view(meta_vals[i].data(), meta_vals[i].size()),
-                              &e.meta)) {
-          (*statuses)[e.item_idx] = StorageStatus::IoError("corrupted metadata record");
-          e.ok = false;
-          continue;
-        }
-        if (e.meta.IsExpired(now_ms)) {
-          e.meta = Metadata{};
-          e.meta.type = KeyType::kHash;
-          e.meta.version = impl_->NextVersion();
-          e.existed_before = false;
-        } else if (e.meta.type != KeyType::kHash) {
-          (*statuses)[e.item_idx] = StorageStatus::WrongType();
-          e.ok = false;
-          continue;
-        } else {
-          e.existed_before = e.meta.size > 0;
-        }
-      }
 
       if (item.field_count == 1) {
         e.dedup_fields.push_back(item.fields[0]);
@@ -395,7 +295,8 @@ void StorageEngine::HGetBatch(
 StorageStatus StorageEngine::HDel(std::string_view key, const std::vector<std::string>& fields,
                                   int64_t* removed_count) {
   auto lk = impl_->db_mu.LockShared();
-  return impl_->HDelInternal(key, fields, removed_count, nullptr);
+  return impl_->RemoveCompoundSubkeysInternal(key, KeyType::kHash, WalOpType::kHDel, fields,
+                                              removed_count, nullptr);
 }
 
 StorageStatus StorageEngine::HGetAll(std::string_view key, std::vector<FieldValue>* out) {
@@ -413,12 +314,7 @@ StorageStatus StorageEngine::HGetAll(std::string_view key, std::vector<FieldValu
   const std::string prefix = EncodeSubKeyPrefix(key, meta.version);
   std::string upper_bound;
   rocksdb::Slice upper_slice;
-  rocksdb::ReadOptions read_opts;
-  if (ComputePrefixUpperBound(prefix, &upper_bound)) {
-    upper_slice = rocksdb::Slice(upper_bound);
-    read_opts.iterate_upper_bound = &upper_slice;
-  }
-  std::unique_ptr<rocksdb::Iterator> it(impl_->db->NewIterator(read_opts, impl_->default_cf));
+  auto it = impl_->NewCompoundPrefixIterator(impl_->default_cf, prefix, &upper_bound, &upper_slice);
   for (it->Seek(prefix); it->Valid(); it->Next()) {
     rocksdb::Slice k = it->key();
     if (!k.starts_with(prefix)) break;

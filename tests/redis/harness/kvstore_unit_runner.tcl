@@ -39,6 +39,7 @@ proc setup_for_test {name} {
     switch -- $name {
         {EXPIRE - It should be still possible to read 'x'} {
             r set x foobar
+            r expire x 60
         }
         {MGET against non existing key} -
         {MGET against non-string key} {

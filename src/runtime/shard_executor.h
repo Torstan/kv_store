@@ -29,7 +29,6 @@ class ShardExecutor {
   void Stop();
 
   bool Submit(size_t producer_id, size_t shard_id, ShardTask task);
-  bool SubmitForKey(size_t producer_id, std::string_view key, ShardTask task);
 
  private:
   struct Impl;

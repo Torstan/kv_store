@@ -86,4 +86,7 @@ uint32_t Crc32(std::string_view data, uint32_t init = 0) noexcept;
 // leading '+', whitespace, and out-of-range values).
 bool ParseCanonicalInt64(std::string_view s, int64_t* out) noexcept;
 
+// Strict base-10 uint64 parser (rejects signs, whitespace, trailing characters, and overflow).
+bool ParseStrictUint64(std::string_view s, uint64_t* out) noexcept;
+
 }  // namespace kvstore::storage

@@ -3,16 +3,17 @@
 #include <sys/stat.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
 #include "rocksdb/cache.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
@@ -57,12 +58,7 @@ void CleanupTransientDirs(const std::string& db_path) {
 bool ParseWalLogNumber(std::string_view fname, uint64_t* num_out) {
   if (!num_out || fname.size() <= 4) return false;
   if (fname.substr(fname.size() - 4) != ".log") return false;
-  std::string_view stem = fname.substr(0, fname.size() - 4);
-  uint64_t num = 0;
-  auto res = std::from_chars(stem.data(), stem.data() + stem.size(), num);
-  if (res.ec != std::errc{} || res.ptr != stem.data() + stem.size()) return false;
-  *num_out = num;
-  return true;
+  return ParseStrictUint64(fname.substr(0, fname.size() - 4), num_out);
 }
 
 }  // namespace
@@ -150,14 +146,9 @@ class ArchivedWalTrimmer final : public rocksdb::EventListener {
 void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]) {
   std::memcpy(out, kCompactSetLogMagic.data(), kCompactSetLogMagic.size());
   out[4] = static_cast<char>(kCompactSetLogVersion);
-  out[5] = static_cast<char>((write_ts_ms >> 56U) & 0xFFU);
-  out[6] = static_cast<char>((write_ts_ms >> 48U) & 0xFFU);
-  out[7] = static_cast<char>((write_ts_ms >> 40U) & 0xFFU);
-  out[8] = static_cast<char>((write_ts_ms >> 32U) & 0xFFU);
-  out[9] = static_cast<char>((write_ts_ms >> 24U) & 0xFFU);
-  out[10] = static_cast<char>((write_ts_ms >> 16U) & 0xFFU);
-  out[11] = static_cast<char>((write_ts_ms >> 8U) & 0xFFU);
-  out[12] = static_cast<char>(write_ts_ms & 0xFFU);
+  for (size_t i = 0; i < 8; ++i) {
+    out[5 + i] = static_cast<char>((write_ts_ms >> ((7U - i) * 8U)) & 0xFFU);
+  }
 }
 
 bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms) {
@@ -243,12 +234,6 @@ void StorageEngine::Impl::CloseDbUnlocked() {
   wal_trimmer.reset();
 }
 
-void StorageEngine::Impl::TrimArchivedWals() const {
-  if (wal_trimmer) {
-    wal_trimmer->Trim();
-  }
-}
-
 void StorageEngine::Impl::NotifyWriteCommitted() {
   // Pair with WaitForWriteAfter's seq_cst waiter increment so writers pay zero mutex/CAS
   // overhead when no replica FeedSession is waiting, while never missing a wakeup.
@@ -269,7 +254,7 @@ void StorageEngine::Impl::NotifyWriteCommitted() {
 
 StorageStatus StorageEngine::Impl::OpenDbUnlocked() {
   rocksdb::DBOptions db_opts;
-  db_opts.create_if_missing = options.create_if_missing;
+  db_opts.create_if_missing = true;
   db_opts.create_missing_column_families = true;
   db_opts.atomic_flush = true;
   db_opts.WAL_ttl_seconds = options.wal_ttl_seconds;
@@ -384,6 +369,7 @@ uint64_t StorageEngine::Impl::NextVersion() {
 StorageStatus StorageEngine::Impl::ReadMetadata(std::string_view key, Metadata* out,
                                                 const uint64_t* fixed_now_ms, std::string* raw_out,
                                                 uint64_t* used_now_ms) const {
+  if (!db) return StorageStatus::IoError("storage engine is closed");
   rocksdb::PinnableSlice pinned;
   rocksdb::Status s =
       db->Get(rocksdb::ReadOptions(), metadata_cf, rocksdb::Slice(key.data(), key.size()), &pinned);
@@ -444,6 +430,11 @@ void StorageEngine::Impl::MultiGetCompoundSubkeys(
   sub_vals->clear();
   sub_rs->clear();
   if (n == 0) return;
+  if (!db) {
+    const StorageStatus closed = StorageStatus::IoError("storage engine is closed");
+    statuses->assign(n, closed);
+    return;
+  }
 
   uint64_t now_ms = 0;
   bool has_now = false;
@@ -495,8 +486,132 @@ void StorageEngine::Impl::MultiGetCompoundSubkeys(
                sub_rs->data(), /*sorted_input=*/false);
 }
 
+void StorageEngine::Impl::MultiGetCompoundMetaForWrite(
+    KeyType expected_type, uint64_t now_ms, const std::vector<rocksdb::Slice>& meta_slices,
+    const std::vector<size_t>& item_indices, std::vector<CompoundWriteMeta>* out_metas,
+    std::vector<StorageStatus>* statuses) {
+  const size_t m = meta_slices.size();
+  out_metas->assign(m, CompoundWriteMeta{});
+  if (m == 0) return;
+  if (!db) {
+    const StorageStatus closed = StorageStatus::IoError("storage engine is closed");
+    for (size_t i = 0; i < m; ++i) {
+      (*statuses)[item_indices[i]] = closed;
+      (*out_metas)[i].ok = false;
+    }
+    return;
+  }
+
+  std::vector<rocksdb::PinnableSlice> meta_vals(m);
+  std::vector<rocksdb::Status> meta_rs(m);
+  db->MultiGet(rocksdb::ReadOptions(), metadata_cf, m, meta_slices.data(), meta_vals.data(),
+               meta_rs.data(), /*sorted_input=*/false);
+
+  for (size_t i = 0; i < m; ++i) {
+    CompoundWriteMeta& entry = (*out_metas)[i];
+    const size_t item_idx = item_indices[i];
+    if (meta_rs[i].IsNotFound()) {
+      entry.meta.type = expected_type;
+      entry.meta.version = NextVersion();
+      entry.existed_before = false;
+      continue;
+    }
+    if (!meta_rs[i].ok()) {
+      (*statuses)[item_idx] = StorageStatus::IoError(meta_rs[i].ToString());
+      entry.ok = false;
+      continue;
+    }
+    if (!Metadata::Decode(std::string_view(meta_vals[i].data(), meta_vals[i].size()),
+                          &entry.meta)) {
+      (*statuses)[item_idx] = StorageStatus::IoError("corrupted metadata record");
+      entry.ok = false;
+      continue;
+    }
+    if (entry.meta.IsExpired(now_ms)) {
+      entry.meta = Metadata{};
+      entry.meta.type = expected_type;
+      entry.meta.version = NextVersion();
+      entry.existed_before = false;
+      continue;
+    }
+    if (entry.meta.type != expected_type) {
+      (*statuses)[item_idx] = StorageStatus::WrongType();
+      entry.ok = false;
+      continue;
+    }
+    entry.existed_before = entry.meta.size > 0;
+  }
+}
+
+std::unique_ptr<rocksdb::Iterator> StorageEngine::Impl::NewCompoundPrefixIterator(
+    rocksdb::ColumnFamilyHandle* cf, std::string_view prefix, std::string* upper_bound,
+    rocksdb::Slice* upper_slice) const {
+  rocksdb::ReadOptions read_opts;
+  if (ComputePrefixUpperBound(prefix, upper_bound)) {
+    *upper_slice = rocksdb::Slice(*upper_bound);
+    read_opts.iterate_upper_bound = upper_slice;
+  }
+  return std::unique_ptr<rocksdb::Iterator>(db->NewIterator(read_opts, cf));
+}
+
+StorageStatus StorageEngine::Impl::RemoveCompoundSubkeysInternal(
+    std::string_view key, KeyType expected_type, WalOpType wal_op_type,
+    const std::vector<std::string>& subkeys, int64_t* removed_count, WriteContext* ctx) {
+  if (!removed_count) return StorageStatus::InvalidArgument("removed_count output is null");
+  *removed_count = 0;
+  if (subkeys.empty()) return StorageStatus::Ok();
+
+  const uint64_t now_ms = NowMs(ctx);
+  Metadata meta;
+  StorageStatus s = ReadCompoundForRead(key, expected_type, &meta, &now_ms);
+  if (s.is_not_found()) return StorageStatus::Ok();
+  if (!s.ok()) return s;
+
+  std::unordered_set<std::string_view> unique_subkeys;
+  unique_subkeys.reserve(subkeys.size());
+  for (const auto& item : subkeys) unique_subkeys.insert(item);
+
+  rocksdb::WriteBatch batch;
+  int64_t removed = 0;
+  for (std::string_view item : unique_subkeys) {
+    std::string subkey = EncodeSubKey(key, meta.version, item);
+    rocksdb::PinnableSlice existing;
+    rocksdb::Status rs = db->Get(rocksdb::ReadOptions(), default_cf, subkey, &existing);
+    if (rs.ok()) {
+      batch.Delete(default_cf, subkey);
+      ++removed;
+    } else if (!rs.IsNotFound()) {
+      return StorageStatus::IoError(rs.ToString());
+    }
+  }
+
+  if (removed == 0) return StorageStatus::Ok();
+
+  meta.size = (meta.size > static_cast<uint64_t>(removed))
+                  ? (meta.size - static_cast<uint64_t>(removed))
+                  : 0;
+  if (meta.size == 0) {
+    batch.Delete(metadata_cf, rocksdb::Slice(key.data(), key.size()));
+  } else {
+    std::string encoded_meta;
+    meta.Encode(&encoded_meta);
+    batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
+  }
+
+  WalOp op;
+  op.type = wal_op_type;
+  op.write_ts_ms = now_ms;
+  op.key.assign(key.data(), key.size());
+  op.items = subkeys;
+  s = WriteBatchWithOp(&batch, op, ctx);
+  if (!s.ok()) return s;
+  *removed_count = removed;
+  return StorageStatus::Ok();
+}
+
 StorageStatus StorageEngine::Impl::CommitWriteBatch(rocksdb::WriteBatch* batch,
                                                     std::string_view log_data, WriteContext* ctx) {
+  if (!db) return StorageStatus::IoError("storage engine is closed");
   if (ctx && ctx->is_replica_apply) {
     ReplicaPersistState st{std::string(ctx->replica_master_repl_id), ctx->replica_seq_end};
     std::string encoded_state = EncodeReplicaPersistState(st);
@@ -544,6 +659,7 @@ StorageStatus StorageEngine::Impl::WriteBatchWithCompactSet(rocksdb::WriteBatch*
 
 StorageStatus StorageEngine::Impl::PersistReplicaStateOnlyUnlocked(std::string_view master_repl_id,
                                                                    uint64_t applied_master_seq) {
+  if (!db) return StorageStatus::IoError("storage engine is closed");
   ReplicaPersistState st{std::string(master_repl_id), applied_master_seq};
   std::string encoded_state = EncodeReplicaPersistState(st);
   rocksdb::WriteBatch batch;

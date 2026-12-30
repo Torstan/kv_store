@@ -164,55 +164,57 @@ def run_diff(
     kv_db = os.path.join(tmp_dir, "kv_db")
     kv_stderr_path = os.path.join(tmp_dir, "kv_server.stderr")
     rd_stderr_path = os.path.join(tmp_dir, "redis.stderr")
-    kv_stderr_file = open(kv_stderr_path, "wb")
+    kv_stderr_file = None
     rd_stderr_file = None
-
-    kv_proc = subprocess.Popen(
-        [
-            server_bin,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(kv_port),
-            "--db-path",
-            kv_db,
-            "--io-threads",
-            "2",
-            "--rocksdb-threads",
-            "2",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=kv_stderr_file,
-    )
-
+    kv_proc: Optional[subprocess.Popen[bytes]] = None
     rd_proc: Optional[subprocess.Popen[bytes]] = None
     container_id: Optional[str] = None
     oracle_label = redis_image
-    if redis_bin:
-        oracle_label = redis_bin
-        rd_stderr_file = open(rd_stderr_path, "wb")
-        rd_proc = subprocess.Popen(
-            [
-                redis_bin,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                str(rd_port),
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=rd_stderr_file,
-        )
-    else:
-        container_id = subprocess.check_output(
-            ["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{rd_port}:6379", redis_image],
-            text=True,
-        ).strip()
 
     try:
+        kv_stderr_file = open(kv_stderr_path, "wb")
+        kv_proc = subprocess.Popen(
+            [
+                server_bin,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(kv_port),
+                "--db-path",
+                kv_db,
+                "--io-threads",
+                "2",
+                "--rocksdb-threads",
+                "2",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=kv_stderr_file,
+        )
+
+        if redis_bin:
+            oracle_label = redis_bin
+            rd_stderr_file = open(rd_stderr_path, "wb")
+            rd_proc = subprocess.Popen(
+                [
+                    redis_bin,
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    str(rd_port),
+                    "--save",
+                    "",
+                    "--appendonly",
+                    "no",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=rd_stderr_file,
+            )
+        else:
+            container_id = subprocess.check_output(
+                ["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{rd_port}:6379", redis_image],
+                text=True,
+            ).strip()
+
         wait_ready(kv_port, proc=kv_proc, stderr_path=kv_stderr_path)
         wait_ready(rd_port, proc=rd_proc, stderr_path=rd_stderr_path if rd_proc else None)
 
@@ -642,11 +644,12 @@ def run_diff(
         )
         return 0
     finally:
-        kv_proc.terminate()
-        try:
-            kv_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            kv_proc.kill()
+        if kv_proc is not None:
+            kv_proc.terminate()
+            try:
+                kv_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                kv_proc.kill()
         if rd_proc is not None:
             rd_proc.terminate()
             try:
@@ -659,7 +662,8 @@ def run_diff(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        kv_stderr_file.close()
+        if kv_stderr_file is not None:
+            kv_stderr_file.close()
         if rd_stderr_file is not None:
             rd_stderr_file.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)

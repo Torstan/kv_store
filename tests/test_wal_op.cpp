@@ -2,10 +2,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -73,6 +75,16 @@ bool ReplayWalToSlave(StorageEngine& master, StorageEngine& slave, uint64_t star
   if (last_seq_out) *last_seq_out = last_seq;
   if (count_out) *count_out = count;
   return true;
+}
+
+StorageStatus HSetViews(StorageEngine& db, std::string_view key,
+                        std::initializer_list<FieldValueView> fields, int64_t* added) {
+  return db.HSet(key, fields.begin(), fields.size(), added);
+}
+
+StorageStatus SAddViews(StorageEngine& db, std::string_view key,
+                        std::initializer_list<std::string_view> members, int64_t* added) {
+  return db.SAdd(key, members.begin(), members.size(), added);
 }
 
 }  // namespace
@@ -270,7 +282,8 @@ KV_TEST(WalStreamReplayAllTypesAndDeterministicTtlUnderClockSkew) {
   EXPECT_TRUE(bool_out);
 
   int64_t count_out = 0;
-  ASSERT_TRUE(master->HSet("h1", {{"f1", "v1"}, {"f2", "v2"}, {"f3", "v3"}}, &count_out).ok());
+  ASSERT_TRUE(
+      HSetViews(*master, "h1", {{"f1", "v1"}, {"f2", "v2"}, {"f3", "v3"}}, &count_out).ok());
   ASSERT_TRUE(master->HDel("h1", {"f2"}, &count_out).ok());
   ASSERT_TRUE(master->Expire("h1", 60, &bool_out).ok());
   EXPECT_TRUE(bool_out);
@@ -278,7 +291,7 @@ KV_TEST(WalStreamReplayAllTypesAndDeterministicTtlUnderClockSkew) {
   // Create a hash with short TTL, let it expire on master, then recreate the SAME key as a list.
   // Because slave clock lags 10s behind, naive replay would fail with WRONGTYPE unless write_ts_ms
   // is honored deterministically.
-  ASSERT_TRUE(master->HSet("reuse_key", {{"old", "hash"}}, &count_out).ok());
+  ASSERT_TRUE(HSetViews(*master, "reuse_key", {{"old", "hash"}}, &count_out).ok());
   ASSERT_TRUE(master->Expire("reuse_key", 2, &bool_out).ok());
   master_clock.AdvanceMs(3000);  // Now expired on master (2003000 >= 2002000), still live on slave!
   ASSERT_TRUE(master->LPush("reuse_key", {"e1", "e2"}, &count_out).ok());
@@ -286,7 +299,7 @@ KV_TEST(WalStreamReplayAllTypesAndDeterministicTtlUnderClockSkew) {
   std::optional<std::string> pop_val;
   ASSERT_TRUE(master->LPop("reuse_key", &pop_val).ok());
 
-  ASSERT_TRUE(master->SAdd("set1", {"a", "b", "c"}, &count_out).ok());
+  ASSERT_TRUE(SAddViews(*master, "set1", {"a", "b", "c"}, &count_out).ok());
   ASSERT_TRUE(master->SRem("set1", {"b"}, &count_out).ok());
 
   ASSERT_TRUE(master->ZAdd("z1", {{1.5, "m1"}, {-2.25, "m2"}, {3.0, "m3"}}, &count_out).ok());
@@ -381,24 +394,19 @@ KV_TEST(CheckpointConcurrentNonIdempotentWritesExactHandoff) {
 
   // Run concurrent non-idempotent writers on distinct keys (respecting single-owner per key)
   // while creating a Checkpoint on master.
-  std::atomic<bool> stop_writers{false};
   std::atomic<int> counter_writes{0};
-  std::atomic<int> list_writes{0};
   std::thread t_counter([&]() {
     int64_t v = 0;
     for (int i = 0; i < 200; ++i) {
       if (master->IncrBy("counter", 1, &v).ok()) {
         counter_writes.fetch_add(1, std::memory_order_relaxed);
       }
-      if (i == 100 && stop_writers.load(std::memory_order_relaxed)) break;
     }
   });
   std::thread t_list([&]() {
     int64_t len = 0;
     for (int i = 0; i < 200; ++i) {
-      if (master->RPush("mylist", {"item_" + std::to_string(i)}, &len).ok()) {
-        list_writes.fetch_add(1, std::memory_order_relaxed);
-      }
+      (void)master->RPush("mylist", {"item_" + std::to_string(i)}, &len);
       if ((i % 5) == 0) {
         std::optional<std::string> popped;
         (void)master->LPop("mylist", &popped);
@@ -411,7 +419,6 @@ KV_TEST(CheckpointConcurrentNonIdempotentWritesExactHandoff) {
   CheckpointInfo ckpt_info;
   StorageStatus ckpt_status = master->CreateCheckpoint(ckpt_dir, &ckpt_info);
 
-  stop_writers.store(true, std::memory_order_relaxed);
   t_counter.join();
   t_list.join();
 
@@ -561,7 +568,7 @@ KV_TEST(GroupCommitConcurrentWalOpsAndReplicaRestartVersionIsolation) {
     const uint64_t seq1 = master->LatestSequenceNumber() + 1;
     int64_t added = 0;
     bool deleted = false;
-    ASSERT_TRUE(master->HSet("hk", {{"stale_field", "stale_val"}}, &added).ok());
+    ASSERT_TRUE(HSetViews(*master, "hk", {{"stale_field", "stale_val"}}, &added).ok());
     ASSERT_TRUE(master->Delete("hk", &deleted).ok());
 
     uint64_t applied = 0;
@@ -572,7 +579,7 @@ KV_TEST(GroupCommitConcurrentWalOpsAndReplicaRestartVersionIsolation) {
     slave = OpenDb(s_dir.Path(), &s_clock);
     ASSERT_TRUE(slave != nullptr);
 
-    ASSERT_TRUE(master->HSet("hk", {{"fresh_field", "fresh_val"}}, &added).ok());
+    ASSERT_TRUE(HSetViews(*master, "hk", {{"fresh_field", "fresh_val"}}, &added).ok());
     ASSERT_TRUE(ReplayWalToSlave(*master, *slave, applied + 1));
 
     std::vector<FieldValue> fields;
@@ -635,7 +642,10 @@ KV_TEST(CompactSetWalEliminatesDoublePayloadAndReplaysFaithfully) {
   writers.emplace_back([&]() {
     int64_t added = 0;
     for (int i = 0; i < 60; ++i) {
-      (void)master->HSet("conc_h", {{"f" + std::to_string(i), "hv" + std::to_string(i)}}, &added);
+      const std::string f = "f" + std::to_string(i);
+      const std::string v = "hv" + std::to_string(i);
+      const FieldValueView fv{f, v};
+      (void)master->HSet("conc_h", &fv, 1, &added);
     }
   });
   for (auto& t : writers) t.join();

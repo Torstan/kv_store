@@ -163,12 +163,7 @@ StorageStatus StorageEngine::LRange(std::string_view key, int64_t start, int64_t
 
   std::string upper_bound;
   rocksdb::Slice upper_slice;
-  rocksdb::ReadOptions read_opts;
-  if (ComputePrefixUpperBound(prefix, &upper_bound)) {
-    upper_slice = rocksdb::Slice(upper_bound);
-    read_opts.iterate_upper_bound = &upper_slice;
-  }
-  std::unique_ptr<rocksdb::Iterator> it(impl_->db->NewIterator(read_opts, impl_->default_cf));
+  auto it = impl_->NewCompoundPrefixIterator(impl_->default_cf, prefix, &upper_bound, &upper_slice);
   int64_t taken = 0;
   for (it->Seek(start_key); it->Valid() && taken < count; it->Next()) {
     if (!it->key().starts_with(prefix)) break;

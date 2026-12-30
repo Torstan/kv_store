@@ -102,6 +102,7 @@ This file records significant architectural decisions and deliberate deferrals f
 - **Revisit Conditions**: If cascading replication (slave-of-slave), semi-synchronous `WAIT` durability, or Raft/Sentinel automatic failover is added in a future milestone.
 - **Revisions**:
   - **2026-12-25**: Cross-referenced subsequent updates — [D006](#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding) added compact 13-byte `KVOS` WAL records for `SET` (retaining `KVOP` v1 compatibility) and post-flush `ArchivedWalTrimmer`; [D007](#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis) replaced the single `db_mu` with 64-stripe `StripedSharedMutex` (all stripes acquired exclusively during `SwapFromCheckpoint`) and waiter-counted `NotifyWriteCommitted`; [D008](#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential) formalized D005's observable contract in `spec/lean/ReplSpec.lean` and hardened `+FULLRESYNC` / `WalOp` validation.
+  - **2026-12-30**: Recorded known control-plane limitation (TODO) — `REPLICAOF`/`SLAVEOF` and `REPLICAOF NO ONE` currently execute synchronously on the connection's `IoWorker` thread (`ReplicaOf`/`PromoteToMaster` join active replication threads and call `ResetReplId`); offloading them onto a dedicated background control thread is deferred to keep the thread model minimal unless live topology switching under strict sibling-connection latency SLAs is required.
 
 ---
 
@@ -141,6 +142,8 @@ This file records significant architectural decisions and deliberate deferrals f
   - Disabling WAL or `PutLogData` on standalone masters: would improve write throughput artificially, but breaks D001 persistence and D005 incremental replication guarantees.
 - **Reversal Cost**: Low to Medium (confined to internal implementation of `src/storage/`, `src/command/`, `src/server/`, and `src/runtime/`; external protocols, CLI flags, and on-disk formats are unchanged).
 - **Revisit Conditions**: If single-connection `d=1` non-pipelined throughput becomes the primary bottleneck (would require revisiting D002's dual-pool boundary) or if `ZSET`/`LIST` deep-pipeline write workloads also warrant dedicated in-shard batch APIs.
+- **Revisions**:
+  - **2026-12-30**: Noted post-D007 API consolidation — `HSetSingle`/`SAddSingle` were merged into `(const T*, size_t)` view overloads on `StorageEngine::HSet` / `StorageEngine::SAdd` (and the redundant `MultiKeyOp` enum was removed in favor of `CommandOp`) without altering D007's batch execution strategy.
 
 ---
 

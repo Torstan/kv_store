@@ -55,7 +55,11 @@ KV_TEST(EndToEndAllCommandsPipelineConcurrencyAndRestartPersistence) {
     EXPECT_EQ(cli.Command({"EXISTS", "s1", "nope"}), ":1\r\n");
     EXPECT_EQ(cli.Command({"EXPIRE", "s1", "120"}), ":1\r\n");
     std::string ttl_reply = cli.Command({"TTL", "s1"});
-    EXPECT_TRUE(ttl_reply.size() >= 4 && ttl_reply[0] == ':');
+    ASSERT_TRUE(ttl_reply.size() >= 4);
+    ASSERT_TRUE(ttl_reply[0] == ':');
+    ASSERT_TRUE(ttl_reply.substr(ttl_reply.size() - 2) == "\r\n");
+    const long long ttl_val = std::stoll(ttl_reply.substr(1, ttl_reply.size() - 3));
+    EXPECT_GE(ttl_val, 100LL);
 
     // Hash.
     EXPECT_EQ(cli.Command({"HSET", "h1", "f1", "v1", "f2", "v2"}), ":2\r\n");
@@ -183,7 +187,7 @@ KV_TEST(DeepPipelineCrossShardParallelismAndSameKeyOrdering) {
   std::unique_ptr<StorageEngine> storage;
   ASSERT_TRUE(StorageEngine::Open(sopts, &storage).ok());
 
-  ShardExecutor executor(4, 3);
+  ShardExecutor executor(4, 2);
   executor.Start();
 
   ServerConfig cfg;
@@ -249,6 +253,31 @@ KV_TEST(DeepPipelineCrossShardParallelismAndSameKeyOrdering) {
     ASSERT_TRUE(cli.ReadReply(&reply));
     EXPECT_EQ(reply, expected[i]);
   }
+
+  cli.Close();
+  server.Stop();
+  executor.Stop();
+}
+
+KV_TEST(CanonicalIntFloatAndExpireOverflowValidation) {
+  kvstore::test::TempDir dir("kv_parse_e2e");
+  StorageOptions sopts;
+  sopts.db_path = dir.Path();
+  std::unique_ptr<StorageEngine> storage;
+  ASSERT_TRUE(StorageEngine::Open(sopts, &storage).ok());
+
+  ShardExecutor executor(2, 2);
+  executor.Start();
+
+  ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.io_threads = 2;
+  KvStoreServer server(cfg, *storage, executor);
+  ASSERT_TRUE(server.Start());
+
+  TcpRespClient cli;
+  ASSERT_TRUE(cli.Connect(server.BoundPort()));
 
   // Regression: canonical base-10 integers & ZADD float zero-underflow vs subnormal.
   EXPECT_EQ(cli.Command({"SET", "neg0_k", "-0"}), std::string("+OK\r\n"));

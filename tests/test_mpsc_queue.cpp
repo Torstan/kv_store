@@ -11,7 +11,6 @@ using namespace kvstore::runtime;
 
 KV_TEST(SingleProducerFifoAndInvalidProducerId) {
   MpscBlockQueue<uint64_t> q(2);
-  EXPECT_EQ(q.MaxProducers(), size_t{2});
   EXPECT_FALSE(q.Enqueue(2, 999));
 
   uint64_t out = 0;

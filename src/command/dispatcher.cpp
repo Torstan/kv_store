@@ -106,8 +106,6 @@ CommandOp IdentifyCommandOp(std::string_view raw) {
   }
 }
 
-bool ParseInt64(std::string_view s, int64_t* out) { return storage::ParseCanonicalInt64(s, out); }
-
 bool ParseScore(std::string_view s, double* out) {
   if (s.empty() || !out) return false;
   if (std::isspace(static_cast<unsigned char>(s.front())) ||
@@ -187,7 +185,7 @@ CommandRoute SyntaxError() {
 bool ParseSetOptions(const protocol::CommandArgs& cmd, SetOptions* opts, std::string* out_resp) {
   if (cmd.args.size() != 5) return true;
   int64_t raw_ttl = 0;
-  if (!ParseInt64(cmd.args[4], &raw_ttl)) {
+  if (!storage::ParseCanonicalInt64(cmd.args[4], &raw_ttl)) {
     AppendError(out_resp, "ERR value is not an integer or out of range");
     return false;
   }
@@ -245,18 +243,12 @@ CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
     case CommandOp::kDel:
       if (argc < 2) return WrongArity(cmd.args[0]);
       route.kind = RouteKind::kMultiKey;
-      route.multi_op = MultiKeyOp::kDel;
       route.is_write = true;
       return route;
     case CommandOp::kExists:
-      if (argc < 2) return WrongArity(cmd.args[0]);
-      route.kind = RouteKind::kMultiKey;
-      route.multi_op = MultiKeyOp::kExists;
-      return route;
     case CommandOp::kMGet:
       if (argc < 2) return WrongArity(cmd.args[0]);
       route.kind = RouteKind::kMultiKey;
-      route.multi_op = MultiKeyOp::kMGet;
       return route;
     case CommandOp::kGet:
     case CommandOp::kType:
@@ -333,6 +325,52 @@ void CommandDispatcher::ExecuteLocal(const protocol::CommandArgs& cmd, std::stri
   } else {
     AppendBulkString(out_resp, cmd.args[1]);
   }
+}
+
+bool CommandDispatcher::WantsInfoReplication(const protocol::CommandArgs& cmd) {
+  return cmd.args.size() == 1 || EqualsIgnoreCase(cmd.args[1], "replication") ||
+         EqualsIgnoreCase(cmd.args[1], "all") || EqualsIgnoreCase(cmd.args[1], "default");
+}
+
+bool CommandDispatcher::ParseReplicaOfArgs(const protocol::CommandArgs& cmd, ReplicaOfTarget* out,
+                                           std::string* error_resp) {
+  if (!out || cmd.args.size() != 3) {
+    if (error_resp) AppendError(error_resp, "ERR wrong number of arguments");
+    return false;
+  }
+  *out = ReplicaOfTarget{};
+  if (EqualsIgnoreCase(cmd.args[1], "NO") && EqualsIgnoreCase(cmd.args[2], "ONE")) {
+    out->promote_to_master = true;
+    return true;
+  }
+  uint64_t port = 0;
+  if (!storage::ParseStrictUint64(cmd.args[2], &port) || port == 0 || port > 65535) {
+    if (error_resp) AppendError(error_resp, "ERR invalid master port");
+    return false;
+  }
+  out->host = cmd.args[1];
+  out->port = static_cast<uint16_t>(port);
+  return true;
+}
+
+bool CommandDispatcher::ParsePsyncArgs(const protocol::CommandArgs& cmd, PsyncArgs* out,
+                                       std::string* error_resp) {
+  if (!out || (cmd.args.size() != 3 && cmd.args.size() != 4)) {
+    if (error_resp) AppendError(error_resp, "ERR invalid PSYNC arguments");
+    return false;
+  }
+  uint64_t next_seq = 0;
+  uint64_t slave_port = 0;
+  if (!storage::ParseStrictUint64(cmd.args[2], &next_seq) ||
+      (cmd.args.size() == 4 &&
+       (!storage::ParseStrictUint64(cmd.args[3], &slave_port) || slave_port > 65535))) {
+    if (error_resp) AppendError(error_resp, "ERR invalid PSYNC arguments");
+    return false;
+  }
+  out->repl_id = cmd.args[1];
+  out->next_seq = next_seq;
+  out->slave_port = static_cast<uint16_t>(slave_port);
+  return true;
 }
 
 void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol::CommandArgs& cmd,
@@ -444,7 +482,7 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
     }
     case CommandOp::kExpire: {
       int64_t seconds = 0;
-      if (!ParseInt64(cmd.args[2], &seconds)) {
+      if (!storage::ParseCanonicalInt64(cmd.args[2], &seconds)) {
         AppendError(out_resp, "ERR value is not an integer or out of range");
         return;
       }
@@ -469,7 +507,7 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
     }
     case CommandOp::kIncrBy: {
       int64_t delta = 0;
-      if (!ParseInt64(cmd.args[2], &delta)) {
+      if (!storage::ParseCanonicalInt64(cmd.args[2], &delta)) {
         AppendError(out_resp, "ERR value is not an integer or out of range");
         return;
       }
@@ -542,7 +580,8 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
     case CommandOp::kLRange: {
       int64_t start = 0;
       int64_t stop = 0;
-      if (!ParseInt64(cmd.args[2], &start) || !ParseInt64(cmd.args[3], &stop)) {
+      if (!storage::ParseCanonicalInt64(cmd.args[2], &start) ||
+          !storage::ParseCanonicalInt64(cmd.args[3], &stop)) {
         AppendError(out_resp, "ERR value is not an integer or out of range");
         return;
       }
@@ -640,7 +679,8 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
     case CommandOp::kZRange: {
       int64_t start = 0;
       int64_t stop = 0;
-      if (!ParseInt64(cmd.args[2], &start) || !ParseInt64(cmd.args[3], &stop)) {
+      if (!storage::ParseCanonicalInt64(cmd.args[2], &start) ||
+          !storage::ParseCanonicalInt64(cmd.args[3], &stop)) {
         AppendError(out_resp, "ERR value is not an integer or out of range");
         return;
       }
@@ -844,7 +884,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
   }
 }
 
-void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, MultiKeyOp op,
+void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, CommandOp op,
                                              const MultiKeyShardInput& input,
                                              MultiKeyShardOutput* out) {
   if (!out) return;
@@ -853,7 +893,7 @@ void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, MultiKeyOp 
   out->count = 0;
   out->error_resp.clear();
 
-  if (op == MultiKeyOp::kMGet) {
+  if (op == CommandOp::kMGet) {
     std::vector<StorageStatus> statuses;
     storage.GetBatch(input.keys, &out->values, &statuses, /*nil_on_wrongtype=*/true);
     for (const auto& s : statuses) {
@@ -865,7 +905,7 @@ void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, MultiKeyOp 
     return;
   }
 
-  if (op == MultiKeyOp::kDel) {
+  if (op == CommandOp::kDel) {
     for (std::string_view key : input.keys) {
       bool deleted = false;
       StorageStatus s = storage.Delete(key, &deleted);
@@ -878,7 +918,7 @@ void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, MultiKeyOp 
     return;
   }
 
-  if (op == MultiKeyOp::kExists) {
+  if (op == CommandOp::kExists) {
     for (std::string_view key : input.keys) {
       bool exists = false;
       StorageStatus s = storage.Exists(key, &exists);
@@ -891,7 +931,7 @@ void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, MultiKeyOp 
   }
 }
 
-void CommandDispatcher::MergeMultiKeyResults(MultiKeyOp op, size_t total_keys,
+void CommandDispatcher::MergeMultiKeyResults(CommandOp op, size_t total_keys,
                                              const std::vector<MultiKeyShardOutput>& shard_outputs,
                                              std::string* out_resp) {
   if (!out_resp) return;
@@ -902,7 +942,7 @@ void CommandDispatcher::MergeMultiKeyResults(MultiKeyOp op, size_t total_keys,
     }
   }
 
-  if (op == MultiKeyOp::kMGet) {
+  if (op == CommandOp::kMGet) {
     std::vector<const std::optional<std::string>*> ordered(total_keys, nullptr);
     for (const auto& so : shard_outputs) {
       for (size_t i = 0; i < so.arg_indices.size(); ++i) {

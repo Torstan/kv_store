@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "storage/storage_engine.h"
@@ -35,6 +37,16 @@ std::unique_ptr<StorageEngine> OpenTestDb(const std::string& path, FakeClock* cl
   auto s = StorageEngine::Open(opts, &engine);
   if (!s.ok()) return nullptr;
   return engine;
+}
+
+StorageStatus HSetViews(StorageEngine& db, std::string_view key,
+                        std::initializer_list<FieldValueView> fields, int64_t* added) {
+  return db.HSet(key, fields.begin(), fields.size(), added);
+}
+
+StorageStatus SAddViews(StorageEngine& db, std::string_view key,
+                        std::initializer_list<std::string_view> members, int64_t* added) {
+  return db.SAdd(key, members.begin(), members.size(), added);
 }
 
 }  // namespace
@@ -108,7 +120,7 @@ KV_TEST(StringGetSetIncrByAndMGetWrongType) {
 
   // GET returns WRONGTYPE for non-string keys (MGET nil_on_wrongtype is covered in GetBatch).
   int64_t added = 0;
-  ASSERT_TRUE(db->HSet("myhash", {{"f", "v"}}, &added).ok());
+  ASSERT_TRUE(HSetViews(*db, "myhash", {{"f", "v"}}, &added).ok());
   EXPECT_EQ(db->Get("myhash", &val).code, StatusCode::kWrongType);
 
   // SET overwrites any existing compound type cleanly.
@@ -128,7 +140,7 @@ KV_TEST(HashCrudDuplicateFieldsAndEmptyAutoDelete) {
 
   int64_t added = 0;
   // Duplicate field in one HSET: last value wins, counted once.
-  ASSERT_TRUE(db->HSet("h", {{"f1", "v1"}, {"f2", "v2"}, {"f1", "v1_new"}}, &added).ok());
+  ASSERT_TRUE(HSetViews(*db, "h", {{"f1", "v1"}, {"f2", "v2"}, {"f1", "v1_new"}}, &added).ok());
   EXPECT_EQ(added, int64_t{2});
 
   std::optional<std::string> v;
@@ -139,7 +151,7 @@ KV_TEST(HashCrudDuplicateFieldsAndEmptyAutoDelete) {
   EXPECT_FALSE(v.has_value());
 
   // Updating existing + adding one new field -> added == 1.
-  ASSERT_TRUE(db->HSet("h", {{"f2", "v2_new"}, {"f3", "v3"}}, &added).ok());
+  ASSERT_TRUE(HSetViews(*db, "h", {{"f2", "v2_new"}, {"f3", "v3"}}, &added).ok());
   EXPECT_EQ(added, int64_t{1});
 
   std::vector<FieldValue> all;
@@ -221,7 +233,7 @@ KV_TEST(SetAddRemIsMemberMembersAndEmptyAutoDelete) {
   ASSERT_TRUE(db != nullptr);
 
   int64_t added = 0;
-  ASSERT_TRUE(db->SAdd("s", {"m1", "m2", "m1", "m3"}, &added).ok());
+  ASSERT_TRUE(SAddViews(*db, "s", {"m1", "m2", "m1", "m3"}, &added).ok());
   EXPECT_EQ(added, int64_t{3});
 
   bool is_mem = false;
@@ -325,14 +337,14 @@ KV_TEST(GenericDelVersionIsolationExpireTtlWrongTypeAndReopenPersistence) {
     // Populate compound key, then DEL (O(1)), then recreate same key with new fields:
     // old fields must NEVER leak into the new version.
     int64_t cnt = 0;
-    ASSERT_TRUE(db->HSet("k", {{"old_f", "old_v"}}, &cnt).ok());
+    ASSERT_TRUE(HSetViews(*db, "k", {{"old_f", "old_v"}}, &cnt).ok());
     bool deleted = false;
     ASSERT_TRUE(db->Delete("k", &deleted).ok());
     EXPECT_TRUE(deleted);
     ASSERT_TRUE(db->Delete("k", &deleted).ok());
     EXPECT_FALSE(deleted);
 
-    ASSERT_TRUE(db->HSet("k", {{"new_f", "new_v"}}, &cnt).ok());
+    ASSERT_TRUE(HSetViews(*db, "k", {{"new_f", "new_v"}}, &cnt).ok());
     std::vector<FieldValue> fields;
     ASSERT_TRUE(db->HGetAll("k", &fields).ok());
     ASSERT_TRUE(fields.size() == 1);
@@ -373,9 +385,9 @@ KV_TEST(GenericDelVersionIsolationExpireTtlWrongTypeAndReopenPersistence) {
 
     // Persist one key of each type to verify reopen durability.
     ASSERT_TRUE(db->Set("p_str", "hello").ok());
-    ASSERT_TRUE(db->HSet("p_hash", {{"hf", "hv"}}, &cnt).ok());
+    ASSERT_TRUE(HSetViews(*db, "p_hash", {{"hf", "hv"}}, &cnt).ok());
     ASSERT_TRUE(db->RPush("p_list", {"le1", "le2"}, &cnt).ok());
-    ASSERT_TRUE(db->SAdd("p_set", {"sm1"}, &cnt).ok());
+    ASSERT_TRUE(SAddViews(*db, "p_set", {"sm1"}, &cnt).ok());
     ASSERT_TRUE(db->ZAdd("p_zset", {{3.5, "zm1"}}, &cnt).ok());
   }
 
@@ -419,15 +431,18 @@ KV_TEST(CompoundPrefixScanBoundariesAndLargeHashGetAll) {
   int64_t added = 0;
 
   std::vector<FieldValue> large_fields;
+  std::vector<FieldValueView> large_views;
   large_fields.reserve(2000);
+  large_views.reserve(2000);
   for (int i = 0; i < 2000; ++i) {
     large_fields.push_back({"f_" + std::to_string(i), "v_" + std::to_string(i)});
+    large_views.push_back({large_fields.back().field, large_fields.back().value});
   }
-  ASSERT_TRUE(db->HSet("h_a", large_fields, &added).ok());
+  ASSERT_TRUE(db->HSet("h_a", large_views.data(), large_views.size(), &added).ok());
   EXPECT_EQ(added, int64_t{2000});
-  ASSERT_TRUE(db->HSet("h_b", {{"other_f", "other_v"}}, &added).ok());
-  ASSERT_TRUE(db->HSet(k_ff, {{"ff_f", "ff_v"}}, &added).ok());
-  ASSERT_TRUE(db->HSet(k_ff_next, {{"ff2_f", "ff2_v"}}, &added).ok());
+  ASSERT_TRUE(HSetViews(*db, "h_b", {{"other_f", "other_v"}}, &added).ok());
+  ASSERT_TRUE(HSetViews(*db, k_ff, {{"ff_f", "ff_v"}}, &added).ok());
+  ASSERT_TRUE(HSetViews(*db, k_ff_next, {{"ff2_f", "ff2_v"}}, &added).ok());
 
   std::vector<FieldValue> h_out;
   ASSERT_TRUE(db->HGetAll("h_a", &h_out).ok());
@@ -439,9 +454,9 @@ KV_TEST(CompoundPrefixScanBoundariesAndLargeHashGetAll) {
 
   // Set, List, ZSet with adjacent keys verify upper-bound isolation as well.
   const std::string k_ff_set("\xff\xff_s", 4);
-  ASSERT_TRUE(db->SAdd(k_ff_set, {"m1", "m2"}, &added).ok());
-  ASSERT_TRUE(db->SAdd("s_a", {"sa1"}, &added).ok());
-  ASSERT_TRUE(db->SAdd("s_b", {"sb1"}, &added).ok());
+  ASSERT_TRUE(SAddViews(*db, k_ff_set, {"m1", "m2"}, &added).ok());
+  ASSERT_TRUE(SAddViews(*db, "s_a", {"sa1"}, &added).ok());
+  ASSERT_TRUE(SAddViews(*db, "s_b", {"sb1"}, &added).ok());
   std::vector<std::string> sm_out;
   ASSERT_TRUE(db->SMembers("s_a", &sm_out).ok());
   EXPECT_EQ(sm_out, (std::vector<std::string>{"sa1"}));
@@ -511,6 +526,17 @@ KV_TEST(BatchReadWriteApisDuplicateKeysWrongTypeAndHSetOverwritePersistence) {
     EXPECT_EQ(statuses[4].code, StatusCode::kWrongType);
 
     db->GetBatch({"k1", "hash_k"}, &vals, &statuses, /*nil_on_wrongtype=*/true);
+    EXPECT_TRUE(statuses[1].ok());
+    EXPECT_FALSE(vals[1].has_value());
+
+    // Advance past k_ttl's 5000 ms TTL and verify GetBatch hides expired keys passively.
+    clock.AdvanceMs(5000);
+    db->GetBatch({"k1", "k_ttl"}, &vals, &statuses, /*nil_on_wrongtype=*/false);
+    ASSERT_TRUE(vals.size() == 2);
+    ASSERT_TRUE(statuses.size() == 2);
+    EXPECT_TRUE(statuses[0].ok());
+    ASSERT_TRUE(vals[0].has_value());
+    EXPECT_EQ(*vals[0], std::string("v1"));
     EXPECT_TRUE(statuses[1].ok());
     EXPECT_FALSE(vals[1].has_value());
 

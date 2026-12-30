@@ -46,7 +46,7 @@ KV_TEST(ShardExecutorSameKeySerializedUnderConcurrency) {
   for (size_t p = 0; p < kProducers; ++p) {
     producers.emplace_back([&, p]() {
       for (int i = 0; i < kOpsPerProducer; ++i) {
-        ASSERT_TRUE(exec.SubmitForKey(p, "hot_key", [&]() {
+        ASSERT_TRUE(exec.Submit(p, exec.ShardForKey("hot_key"), [&]() {
           ++non_atomic_counter;
           if (completed.fetch_add(1, std::memory_order_acq_rel) + 1 ==
               static_cast<int>(kProducers) * kOpsPerProducer) {
@@ -108,7 +108,49 @@ KV_TEST(CommandDispatcherClassificationAndMultiKeyScatterGather) {
   {
     auto r = CommandDispatcher::Classify({{"mget", "k1", "k2"}});
     EXPECT_EQ(r.kind, RouteKind::kMultiKey);
-    EXPECT_EQ(r.multi_op, MultiKeyOp::kMGet);
+    EXPECT_EQ(r.op, CommandOp::kMGet);
+  }
+  {
+    // Control-plane argument parsers owned by CommandDispatcher.
+    EXPECT_TRUE(CommandDispatcher::WantsInfoReplication({{"INFO"}}));
+    EXPECT_TRUE(CommandDispatcher::WantsInfoReplication({{"INFO", "Replication"}}));
+    EXPECT_TRUE(CommandDispatcher::WantsInfoReplication({{"INFO", "ALL"}}));
+    EXPECT_TRUE(CommandDispatcher::WantsInfoReplication({{"INFO", "default"}}));
+    EXPECT_FALSE(CommandDispatcher::WantsInfoReplication({{"INFO", "memory"}}));
+
+    ReplicaOfTarget target;
+    std::string err;
+    ASSERT_TRUE(CommandDispatcher::ParseReplicaOfArgs({{"REPLICAOF", "no", "ONE"}}, &target, &err));
+    EXPECT_TRUE(target.promote_to_master);
+    ASSERT_TRUE(
+        CommandDispatcher::ParseReplicaOfArgs({{"REPLICAOF", "127.0.0.1", "6379"}}, &target, &err));
+    EXPECT_FALSE(target.promote_to_master);
+    EXPECT_EQ(target.host, std::string("127.0.0.1"));
+    EXPECT_EQ(target.port, uint16_t{6379});
+    err.clear();
+    EXPECT_FALSE(
+        CommandDispatcher::ParseReplicaOfArgs({{"REPLICAOF", "127.0.0.1", "0"}}, &target, &err));
+    EXPECT_TRUE(err.rfind("-ERR ", 0) == 0);
+    err.clear();
+    EXPECT_FALSE(CommandDispatcher::ParseReplicaOfArgs({{"REPLICAOF", "127.0.0.1", "70000"}},
+                                                       &target, &err));
+    EXPECT_TRUE(err.rfind("-ERR ", 0) == 0);
+
+    PsyncArgs psync;
+    ASSERT_TRUE(CommandDispatcher::ParsePsyncArgs({{"PSYNC", "?", "0"}}, &psync, &err));
+    EXPECT_EQ(psync.repl_id, std::string("?"));
+    EXPECT_EQ(psync.next_seq, uint64_t{0});
+    EXPECT_EQ(psync.slave_port, uint16_t{0});
+    ASSERT_TRUE(CommandDispatcher::ParsePsyncArgs({{"PSYNC", "abc", "42", "6380"}}, &psync, &err));
+    EXPECT_EQ(psync.repl_id, std::string("abc"));
+    EXPECT_EQ(psync.next_seq, uint64_t{42});
+    EXPECT_EQ(psync.slave_port, uint16_t{6380});
+    err.clear();
+    EXPECT_FALSE(CommandDispatcher::ParsePsyncArgs({{"PSYNC", "abc", "-1"}}, &psync, &err));
+    EXPECT_TRUE(err.rfind("-ERR ", 0) == 0);
+    err.clear();
+    EXPECT_FALSE(CommandDispatcher::ParsePsyncArgs({{"PSYNC", "abc", "1", "65536"}}, &psync, &err));
+    EXPECT_TRUE(err.rfind("-ERR ", 0) == 0);
   }
 
   // Multi-key scatter-gather across ShardExecutor preserving order & duplicate semantics.
@@ -121,7 +163,7 @@ KV_TEST(CommandDispatcherClassificationAndMultiKeyScatterGather) {
     std::condition_variable cv;
     bool done = false;
     const auto route = CommandDispatcher::Classify(cmd);
-    exec.SubmitForKey(0, cmd.args[1], [&]() {
+    exec.Submit(0, exec.ShardForKey(cmd.args[1]), [&]() {
       CommandDispatcher::ExecuteSingleKey(*db, cmd, route.op, &resp);
       std::lock_guard<std::mutex> lk(mu);
       done = true;
@@ -154,7 +196,7 @@ KV_TEST(CommandDispatcherClassificationAndMultiKeyScatterGather) {
       const MultiKeyShardInput* shard_input_ptr = &entry.second;
       const size_t out_idx = idx++;
       if (!exec.Submit(0, shard, [&, out_idx, shard_input_ptr]() {
-            CommandDispatcher::ExecuteMultiKeyShard(*db, route.multi_op, *shard_input_ptr,
+            CommandDispatcher::ExecuteMultiKeyShard(*db, route.op, *shard_input_ptr,
                                                     &outputs[out_idx]);
             if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
               std::lock_guard<std::mutex> lk(mu);
@@ -173,7 +215,7 @@ KV_TEST(CommandDispatcherClassificationAndMultiKeyScatterGather) {
     }
 
     std::string resp;
-    CommandDispatcher::MergeMultiKeyResults(route.multi_op, cmd.args.size() - 1, outputs, &resp);
+    CommandDispatcher::MergeMultiKeyResults(route.op, cmd.args.size() - 1, outputs, &resp);
     return resp;
   };
 

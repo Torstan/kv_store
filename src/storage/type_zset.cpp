@@ -231,12 +231,8 @@ StorageStatus StorageEngine::ZRange(std::string_view key, int64_t start, int64_t
   const std::string prefix = EncodeSubKeyPrefix(key, meta.version);
   std::string upper_bound;
   rocksdb::Slice upper_slice;
-  rocksdb::ReadOptions read_opts;
-  if (ComputePrefixUpperBound(prefix, &upper_bound)) {
-    upper_slice = rocksdb::Slice(upper_bound);
-    read_opts.iterate_upper_bound = &upper_slice;
-  }
-  std::unique_ptr<rocksdb::Iterator> it(impl_->db->NewIterator(read_opts, impl_->zset_score_cf));
+  auto it =
+      impl_->NewCompoundPrefixIterator(impl_->zset_score_cf, prefix, &upper_bound, &upper_slice);
 
   out->reserve(static_cast<size_t>(stop - start + 1));
   int64_t idx = 0;

@@ -14,7 +14,6 @@ namespace kvstore::replication {
 
 struct ReplicationConfig {
   std::string db_path;
-  uint16_t listening_port{6379};
   size_t replica_producer_id{0};
   size_t max_replicas{64};
   std::string initial_master_host;

@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -54,15 +53,6 @@ std::string EncodePsyncCommand(std::string_view repl_id, uint64_t next_seq,
   protocol::RespEncoder::AppendBulkString(&out, std::to_string(next_seq));
   protocol::RespEncoder::AppendBulkString(&out, std::to_string(listening_port));
   return out;
-}
-
-bool ParseStrictU64(std::string_view s, uint64_t* out) noexcept {
-  if (s.empty() || !out) return false;
-  uint64_t v = 0;
-  auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-  if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
-  *out = v;
-  return true;
 }
 
 std::vector<std::string> SplitSpaces(std::string_view s) {
@@ -151,7 +141,7 @@ struct ReplicationManager::Impl {
   std::thread replica_thread;
 
   Impl(ReplicationConfig cfg, storage::StorageEngine& st, runtime::ShardExecutor& ex)
-      : config(std::move(cfg)), storage(st), executor(ex), listening_port(config.listening_port) {
+      : config(std::move(cfg)), storage(st), executor(ex) {
     // Enforce read-only immediately at construction if --replicaof is configured,
     // eliminating any startup write window before Start() runs.
     if (!config.initial_master_host.empty() && config.initial_master_port > 0) {
@@ -534,8 +524,9 @@ struct ReplicationManager::Impl {
         uint64_t ckpt_seq = 0;
         uint64_t max_ver = 0;
         uint64_t raw_file_count = 0;
-        if (!ParseStrictU64(parts[1], &ckpt_seq) || !ParseStrictU64(parts[2], &max_ver) ||
-            !ParseStrictU64(parts[3], &raw_file_count)) {
+        if (!storage::ParseStrictUint64(parts[1], &ckpt_seq) ||
+            !storage::ParseStrictUint64(parts[2], &max_ver) ||
+            !storage::ParseStrictUint64(parts[3], &raw_file_count)) {
           WaitBackoff(&backoff_ms);
           continue;
         }

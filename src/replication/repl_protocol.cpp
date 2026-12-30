@@ -32,15 +32,10 @@ int SendFlags() noexcept {
 #endif
 }
 
-bool SetNonBlocking(int fd, bool non_block) {
+bool SetNonBlocking(int fd) {
   int fl = ::fcntl(fd, F_GETFL, 0);
   if (fl < 0) return false;
-  unsigned int ufl = static_cast<unsigned int>(fl);
-  if (non_block) {
-    ufl |= static_cast<unsigned int>(O_NONBLOCK);
-  } else {
-    ufl &= ~static_cast<unsigned int>(O_NONBLOCK);
-  }
+  unsigned int ufl = static_cast<unsigned int>(fl) | static_cast<unsigned int>(O_NONBLOCK);
   return ::fcntl(fd, F_SETFL, static_cast<int>(ufl)) >= 0;
 }
 
@@ -65,7 +60,7 @@ void ConfigureReplicationSocket(int fd) {
   int nosigpipe = 1;
   ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
 #endif
-  (void)SetNonBlocking(fd, true);
+  (void)SetNonBlocking(fd);
 }
 
 int ConnectTcpWithCancel(const std::string& host, uint16_t port, int timeout_ms,
@@ -203,9 +198,14 @@ bool RecvLineCrlf(int fd, std::string* line_out, size_t max_len, const std::atom
                   int timeout_ms) {
   if (!line_out) return false;
   line_out->clear();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (line_out->size() < max_len) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const int remain_ms = static_cast<int>(std::max<int64_t>(
+        1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
     char c = 0;
-    if (!RecvExact(fd, &c, 1, cancel, timeout_ms)) return false;
+    if (!RecvExact(fd, &c, 1, cancel, remain_ms)) return false;
     line_out->push_back(c);
     if (line_out->size() >= 2 && (*line_out)[line_out->size() - 2] == '\r' &&
         (*line_out)[line_out->size() - 1] == '\n') {

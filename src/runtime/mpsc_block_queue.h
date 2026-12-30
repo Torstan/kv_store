@@ -125,8 +125,6 @@ class MpscBlockQueue {
     wait_cv_.notify_one();
   }
 
-  size_t MaxProducers() const noexcept { return max_producers_; }
-
   size_t ReclaimedBlockCount() const noexcept {
     return reclaimed_blocks_.load(std::memory_order_relaxed);
   }

@@ -40,7 +40,7 @@ These project-specific outcomes are unacceptable. They may raise verification re
 
 1. **Data Loss, Corruption, or Replication Divergence**: Never break single-`WriteBatch` atomicity (`metadata` + subkeys, or replica mutation + `replica_state` + `min_version`), omit `PutLogData` (`KVOS`/`KVOP`) on master writes, accept bad CRC32 or path-traversal replication frames, or continue incremental sync across a `WalStream` sequence gap instead of falling back to full sync.
 2. **Module & Runtime Boundary Leaks**: Never include `<rocksdb/...>` in public headers or outside `src/storage/`; never include `libco` headers in `src/server/server.h` or outside `src/server/`; never link `libco`'s `co_hook_sys_call.cpp` (its `::fcntl()` hook breaks RocksDB `F_FULLFSYNC` on macOS); never call `co::CoCond`, `co::FdWatcher`, or `co::ThreadEnv` off their owning `IoWorker` thread.
-3. **Key-Ownership & Memory-Ordering Regressions**: Never execute key reads/writes or replicated `WalOp` replays outside `ShardExecutor`'s owning shard (`Fnv1a64(key) % M`); never weaken `seq_cst` Dekker fences in `MpscBlockQueue`, `IoWorker` wakeup pipe, or `NotifyWriteCommitted` without re-verifying under `make test-tsan` and `make spec-genmc`.
+3. **Key-Ownership & Memory-Ordering Regressions**: Never execute key reads/writes or replicated `WalOp` replays outside `ShardExecutor`'s owning shard (`Fnv1a64(key) % M`); never weaken `seq_cst` Dekker fences in `MpscBlockQueue`, `IoWorker` wakeup pipe, or `NotifyWriteCommitted` without re-verifying under `make test-tsan` (and `make spec-genmc` for the `IoWorker` wakeup-pipe handshake).
 4. **Untrusted-Input Crashes or Unbounded Allocation**: Wire parsers (`RespParser`, `WalOp`, replication frames) must enforce size and format bounds (`max_inline_bytes`, canonical int64 / strict unsigned parsing, `NaN` score rejection, `seq_end >= seq_start`) without crashing or unbounded allocation.
 
 ## Document Write Zones and Spec Store
@@ -90,7 +90,7 @@ Async Master-Slave Replication Path (D005):
   ReplicaClient -> TCP connect to Master RESP port -> PSYNC <repl_id> <next_seq> <port>
     -> Master FeedSession (dedicated thread, 1 per replica):
          - Full Sync (+FULLRESYNC): CreateCheckpoint -> OpenForReadOnly(exact_seq)
-           -> stream SST/MANIFEST files (CRC32) -> Replica SwapFromCheckpoint (unique_lock<db_mu>)
+           -> stream SST/MANIFEST files (CRC32) -> Replica SwapFromCheckpoint (StripedSharedMutex::LockUnique)
            -> ACK(exact_seq) -> resume WAL at exact_seq + 1
          - Incremental Sync (+CONTINUE / post-fullsync): WalStream (GetUpdatesSince + group-commit
            PutLogData extraction + unconditional seq continuity check)
@@ -110,6 +110,7 @@ Async Master-Slave Replication Path (D005):
 6. **Known Deferrals & Implementation Gaps**:
    - Deferred compaction GC ([D003](DECISIONS.md#d003-deferred-background-compaction-gc-and-scoped-v1-command-surface)): orphaned subkeys and expired keys remain on disk until a future `CompactionFilter` is added (see Explicit Non-Goals above for D003/D005 scope boundaries).
    - Build coupling ([D004](DECISIONS.md#d004-rocksdb-as-git-submodule-and-external-local-libco-linkage)): `libco` is linked from external local path `LIBCO_DIR` (default `/Users/ginobili/code/self/libco`) rather than vendored in-repo.
+   - Admin control-plane blocking TODO ([D005](DECISIONS.md#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync)): `REPLICAOF`/`SLAVEOF` and `REPLICAOF NO ONE` currently execute synchronously on the connection's `IoWorker` thread (joining active replication threads and calling `ResetReplId`); offloading them onto a dedicated control thread is deferred as a TODO until live topology switching under strict sibling-connection latency SLAs is required.
    - Benchmark freshness: [docs/benchmark-report.md](docs/benchmark-report.md) reflects the D007 snapshot prior to D008 correctness hardening.
 
 ## Verification Entrypoints

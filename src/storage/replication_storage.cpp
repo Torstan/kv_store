@@ -307,7 +307,7 @@ std::string StorageEngine::ReplId() const {
   return impl_->self_repl_id;
 }
 
-StorageStatus StorageEngine::ResetReplId(std::string* new_id) {
+StorageStatus StorageEngine::ResetReplId() {
   auto lk = impl_->db_mu.LockUnique();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
 
@@ -325,9 +325,8 @@ StorageStatus StorageEngine::ResetReplId(std::string* new_id) {
   rocksdb::Status s = impl_->db->Write(rocksdb::WriteOptions(), &batch);
   if (!s.ok()) return StorageStatus::IoError(s.ToString());
 
-  impl_->self_repl_id = fresh;
+  impl_->self_repl_id = std::move(fresh);
   impl_->NotifyWriteCommitted();
-  if (new_id) *new_id = std::move(fresh);
   return StorageStatus::Ok();
 }
 
@@ -407,7 +406,8 @@ StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view
     }
     case WalOpType::kHDel: {
       int64_t removed = 0;
-      s = impl_->HDelInternal(op.key, op.items, &removed, &ctx);
+      s = impl_->RemoveCompoundSubkeysInternal(op.key, KeyType::kHash, WalOpType::kHDel, op.items,
+                                               &removed, &ctx);
       break;
     }
     case WalOpType::kLPush: {
@@ -437,7 +437,8 @@ StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view
     }
     case WalOpType::kSRem: {
       int64_t removed = 0;
-      s = impl_->SRemInternal(op.key, op.items, &removed, &ctx);
+      s = impl_->RemoveCompoundSubkeysInternal(op.key, KeyType::kSet, WalOpType::kSRem, op.items,
+                                               &removed, &ctx);
       break;
     }
     case WalOpType::kZAdd: {
@@ -558,12 +559,21 @@ StorageStatus StorageEngine::SwapFromCheckpoint(const std::string& staging_dir,
 
   {
     auto lk = impl_->db_mu.LockUnique();
-    auto rollback_to_old = [&]() {
+    auto append_rollback_error = [](StorageStatus primary, const StorageStatus& rollback_status) {
+      if (!rollback_status.ok()) {
+        primary.message += "; rollback reopen failed: " + rollback_status.message;
+      }
+      return primary;
+    };
+    auto rollback_to_old = [&]() -> StorageStatus {
       impl_->CloseDbUnlocked();
       std::error_code r_ec;
       std::filesystem::remove_all(impl_->options.db_path, r_ec);
       std::filesystem::rename(old_path, impl_->options.db_path, r_ec);
-      (void)impl_->OpenDbUnlocked();
+      if (r_ec) {
+        return StorageStatus::IoError("failed to restore old db dir: " + r_ec.message());
+      }
+      return impl_->OpenDbUnlocked();
     };
 
     impl_->CloseDbUnlocked();
@@ -572,27 +582,32 @@ StorageStatus StorageEngine::SwapFromCheckpoint(const std::string& staging_dir,
     ec.clear();
     std::filesystem::rename(impl_->options.db_path, old_path, ec);
     if (ec) {
-      (void)impl_->OpenDbUnlocked();
-      return StorageStatus::IoError("failed to move old db dir aside: " + ec.message());
+      StorageStatus rs = impl_->OpenDbUnlocked();
+      return append_rollback_error(
+          StorageStatus::IoError("failed to move old db dir aside: " + ec.message()), rs);
     }
 
     std::filesystem::rename(staging_dir, impl_->options.db_path, ec);
     if (ec) {
       std::error_code r_ec;
       std::filesystem::rename(old_path, impl_->options.db_path, r_ec);
-      (void)impl_->OpenDbUnlocked();
-      return StorageStatus::IoError("failed to install staging db dir: " + ec.message());
+      StorageStatus rs =
+          r_ec ? StorageStatus::IoError("failed to restore old db dir: " + r_ec.message())
+               : impl_->OpenDbUnlocked();
+      return append_rollback_error(
+          StorageStatus::IoError("failed to install staging db dir: " + ec.message()), rs);
     }
 
     StorageStatus os = impl_->OpenDbUnlocked();
     if (!os.ok()) {
-      rollback_to_old();
-      return os;
+      StorageStatus rs = rollback_to_old();
+      return append_rollback_error(std::move(os), rs);
     }
 
     if (impl_->db->GetLatestSequenceNumber() != expected_seq) {
-      rollback_to_old();
-      return StorageStatus::IoError("reopened checkpoint sequence mismatch");
+      StorageStatus rs = rollback_to_old();
+      return append_rollback_error(StorageStatus::IoError("reopened checkpoint sequence mismatch"),
+                                   rs);
     }
 
     impl_->version_gen.AdvanceAtLeast(master_max_version);
@@ -614,8 +629,8 @@ StorageStatus StorageEngine::SwapFromCheckpoint(const std::string& staging_dir,
 
     rocksdb::Status ws = impl_->db->Write(rocksdb::WriteOptions(), &batch);
     if (!ws.ok()) {
-      rollback_to_old();
-      return StorageStatus::IoError(ws.ToString());
+      StorageStatus rs = rollback_to_old();
+      return append_rollback_error(StorageStatus::IoError(ws.ToString()), rs);
     }
     impl_->self_repl_id = std::move(replica_self_id);
     impl_->last_committed_seq.store(impl_->db->GetLatestSequenceNumber(),
@@ -705,7 +720,6 @@ StorageStatus StorageEngine::FlushAll() {
   };
   rocksdb::Status s = impl_->db->Flush(fopts, cfs);
   if (!s.ok()) return StorageStatus::IoError(s.ToString());
-  impl_->TrimArchivedWals();
   return StorageStatus::Ok();
 }
 

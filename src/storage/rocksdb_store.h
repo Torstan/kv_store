@@ -92,6 +92,32 @@ struct WriteContext {
   bool batch_committed{false};
 };
 
+struct CompoundWriteMeta {
+  Metadata meta;
+  bool existed_before{false};
+  bool ok{true};
+};
+
+// Finds the maximal contiguous run starting at `pos` of items satisfying `has_work` with distinct
+// `.key` values, preserving duplicate-key execution order across consecutive runs.
+template <typename Item, typename Pred>
+size_t FindDistinctKeyRunEnd(const std::vector<Item>& items, size_t pos, Pred has_work) {
+  const size_t n = items.size();
+  size_t run_end = pos + 1;
+  while (run_end < n && has_work(items[run_end])) {
+    bool dup = false;
+    for (size_t j = pos; j < run_end; ++j) {
+      if (items[j].key == items[run_end].key) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) break;
+    ++run_end;
+  }
+  return run_end;
+}
+
 // Private RocksDB state owned by StorageEngine::Impl.
 // Never included by public headers or modules outside src/storage/.
 struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding) -- cache-line
@@ -124,7 +150,6 @@ struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding
   StorageStatus OpenDbUnlocked();
   void CloseDbUnlocked();
   void NotifyWriteCommitted();
-  void TrimArchivedWals() const;
 
   uint64_t NowMs(const WriteContext* ctx = nullptr) const;
   uint64_t NextVersion();
@@ -150,6 +175,15 @@ struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding
       const std::vector<std::pair<std::string_view, std::string_view>>& key_subkeys,
       std::vector<size_t>* sub_indices, std::vector<rocksdb::PinnableSlice>* sub_vals,
       std::vector<rocksdb::Status>* sub_rs, std::vector<StorageStatus>* statuses) const;
+  void MultiGetCompoundMetaForWrite(KeyType expected_type, uint64_t now_ms,
+                                    const std::vector<rocksdb::Slice>& meta_slices,
+                                    const std::vector<size_t>& item_indices,
+                                    std::vector<CompoundWriteMeta>* out_metas,
+                                    std::vector<StorageStatus>* statuses);
+  std::unique_ptr<rocksdb::Iterator> NewCompoundPrefixIterator(rocksdb::ColumnFamilyHandle* cf,
+                                                               std::string_view prefix,
+                                                               std::string* upper_bound,
+                                                               rocksdb::Slice* upper_slice) const;
 
   StorageStatus CommitWriteBatch(rocksdb::WriteBatch* batch, std::string_view log_data,
                                  WriteContext* ctx = nullptr);
@@ -171,8 +205,10 @@ struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding
                                WriteContext* ctx);
   StorageStatus HSetInternal(std::string_view key, const FieldValueView* fields, size_t field_count,
                              int64_t* added_count, WriteContext* ctx);
-  StorageStatus HDelInternal(std::string_view key, const std::vector<std::string>& fields,
-                             int64_t* removed_count, WriteContext* ctx);
+  StorageStatus RemoveCompoundSubkeysInternal(std::string_view key, KeyType expected_type,
+                                              WalOpType wal_op_type,
+                                              const std::vector<std::string>& subkeys,
+                                              int64_t* removed_count, WriteContext* ctx);
   StorageStatus LPushInternal(std::string_view key, const std::vector<std::string>& elements,
                               int64_t* new_len, WriteContext* ctx);
   StorageStatus RPushInternal(std::string_view key, const std::vector<std::string>& elements,
@@ -181,8 +217,6 @@ struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding
                              WriteContext* ctx);
   StorageStatus SAddInternal(std::string_view key, const std::string_view* members,
                              size_t member_count, int64_t* added_count, WriteContext* ctx);
-  StorageStatus SRemInternal(std::string_view key, const std::vector<std::string>& members,
-                             int64_t* removed_count, WriteContext* ctx);
   StorageStatus ZAddInternal(std::string_view key, const std::vector<ScoreMember>& members,
                              int64_t* added_count, WriteContext* ctx);
   StorageStatus ZRemInternal(std::string_view key, const std::vector<std::string>& members,

@@ -619,7 +619,7 @@
         <rect x="616" y="142" width="196" height="84" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.4"/>
         <text x="714" y="164" text-anchor="middle" font-size="11.5" class="svg-title">全量落盘与原子切库</text>
         <text x="714" y="183" text-anchor="middle" font-size="10" class="svg-sub">staging 目录校验 exact_seq</text>
-        <text x="714" y="199" text-anchor="middle" font-size="10" class="svg-sub">unique_lock(db_mu) 原子 rename</text>
+        <text x="714" y="199" text-anchor="middle" font-size="10" class="svg-sub">StripedSharedMutex LockUnique 原子 rename</text>
         <text x="714" y="215" text-anchor="middle" font-size="10" class="svg-sub">失败回滚 .old · 推进 ver 下限</text>
 
         <rect x="832" y="142" width="196" height="84" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.4"/>
