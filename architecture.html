@@ -3,60 +3,116 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>kvstore_server 架构总图与模块详图</title>
+<title>kvstore_server 系统架构总图与核心机制详图</title>
 <style>
   :root {
-    --bg: #f7f9fc;
+    --bg: #f6f8fb;
     --surface: #ffffff;
     --surface-alt: #f0f4f9;
-    --border: #d5dfec;
-    --text: #162235;
-    --muted: #52627a;
-    --accent: #1d5fd6;
-    --accent-soft: #e8f0fe;
-    --green: #147d56;
-    --green-soft: #e6f6ef;
-    --amber: #b4690e;
-    --amber-soft: #fef4e6;
-    --purple: #6b3fd6;
-    --purple-soft: #f2edfe;
-    --red: #c23030;
-    --red-soft: #fdecec;
-    --shadow: 0 4px 16px rgba(22, 34, 53, 0.06);
+    --surface-elev: #fbfdff;
+    --border: #d4deec;
+    --border-strong: #b6c6dd;
+    --text: #142033;
+    --muted: #4f6078;
+    --primary: #1b5fd4;
+    --primary-soft: #e8f0fe;
+    --runtime: #693cd4;
+    --runtime-soft: #f2edfe;
+    --storage: #117a53;
+    --storage-soft: #e6f6ef;
+    --async: #b56408;
+    --async-soft: #fef3e2;
+    --danger: #c42d2d;
+    --danger-soft: #fdecec;
+    --shadow: 0 4px 18px rgba(20, 32, 51, 0.06);
+    --focus-ring: 0 0 0 3px rgba(27, 95, 212, 0.35);
+    --code-bg: #eef3fa;
   }
+
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1623;
-      --surface: #172133;
-      --surface-alt: #1e2b42;
-      --border: #2c3e5e;
-      --text: #e8effa;
-      --muted: #9eb3d1;
-      --accent: #7ab0ff;
-      --accent-soft: #1a2d4d;
-      --green: #4bd09a;
-      --green-soft: #143329;
-      --amber: #f4b65c;
-      --amber-soft: #362814;
-      --purple: #b89aff;
-      --purple-soft: #271d45;
-      --red: #ff8585;
-      --red-soft: #3c1b1b;
-      --shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+    :root:not([data-theme="light"]) {
+      --bg: #0d1421;
+      --surface: #151f30;
+      --surface-alt: #1c2940;
+      --surface-elev: #192539;
+      --border: #2a3c5b;
+      --border-strong: #3c537a;
+      --text: #e9f0fb;
+      --muted: #9db2d0;
+      --primary: #77aeff;
+      --primary-soft: #182c4d;
+      --runtime: #b899ff;
+      --runtime-soft: #261c46;
+      --storage: #49d19a;
+      --storage-soft: #133329;
+      --async: #f5b659;
+      --async-soft: #362712;
+      --danger: #ff8282;
+      --danger-soft: #3d1a1a;
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      --focus-ring: 0 0 0 3px rgba(119, 174, 255, 0.45);
+      --code-bg: #101929;
     }
   }
+
+  :root[data-theme="dark"] {
+    --bg: #0d1421;
+    --surface: #151f30;
+    --surface-alt: #1c2940;
+    --surface-elev: #192539;
+    --border: #2a3c5b;
+    --border-strong: #3c537a;
+    --text: #e9f0fb;
+    --muted: #9db2d0;
+    --primary: #77aeff;
+    --primary-soft: #182c4d;
+    --runtime: #b899ff;
+    --runtime-soft: #261c46;
+    --storage: #49d19a;
+    --storage-soft: #133329;
+    --async: #f5b659;
+    --async-soft: #362712;
+    --danger: #ff8282;
+    --danger-soft: #3d1a1a;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    --focus-ring: 0 0 0 3px rgba(119, 174, 255, 0.45);
+    --code-bg: #101929;
+  }
+
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     background: var(--bg);
     color: var(--text);
-    line-height: 1.55;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
   }
+
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 100;
+    background: var(--primary);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 8px;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 0.88rem;
+  }
+  .skip-link:focus {
+    left: 16px;
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
   header {
     position: sticky;
     top: 0;
-    z-index: 20;
+    z-index: 30;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
     padding: 12px 24px;
@@ -64,30 +120,125 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
   }
-  @media (max-width: 900px) {
+  @media (max-width: 960px) {
     header { position: static; }
   }
-  .brand h1 { margin: 0; font-size: 1.12rem; }
-  .brand p { margin: 2px 0 0; font-size: 0.85rem; color: var(--muted); }
-  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  .brand { min-width: 240px; }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.12rem;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand .ver-pill {
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    border: 1px solid var(--border);
+  }
+  .brand p {
+    margin: 2px 0 0;
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+
+  .header-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
   nav a {
     text-decoration: none;
     color: var(--text);
     background: var(--surface-alt);
     border: 1px solid var(--border);
-    padding: 5px 11px;
+    padding: 5px 10px;
     border-radius: 8px;
-    font-size: 0.84rem;
+    font-size: 0.82rem;
     font-weight: 500;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
   }
-  nav a:hover, nav a:focus-visible {
-    border-color: var(--accent);
-    color: var(--accent);
+  nav a:hover, nav a:focus-visible, nav a[aria-current="true"] {
+    border-color: var(--primary);
+    color: var(--primary);
+    background: var(--primary-soft);
     outline: none;
   }
-  main { max-width: 1200px; margin: 0 auto; padding: 24px 20px 64px; }
+  nav a:focus-visible { box-shadow: var(--focus-ring); }
+
+  .theme-btn {
+    border: 1px solid var(--border-strong);
+    background: var(--surface-alt);
+    color: var(--text);
+    padding: 5px 11px;
+    border-radius: 8px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .theme-btn:hover { border-color: var(--primary); color: var(--primary); }
+  .theme-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+  main {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 20px 20px 64px;
+  }
+
+  /* Pyramid Executive Banner */
+  .hero-summary {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--primary);
+    border-radius: 12px;
+    padding: 16px 20px;
+    margin-bottom: 20px;
+    box-shadow: var(--shadow);
+  }
+  .hero-summary p {
+    margin: 0 0 12px;
+    font-size: 0.96rem;
+    color: var(--text);
+  }
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+  }
+  .kpi-item {
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 12px;
+    font-size: 0.83rem;
+  }
+  .kpi-item strong {
+    display: block;
+    font-size: 0.84rem;
+    color: var(--text);
+    margin-bottom: 2px;
+  }
+  .kpi-item span { color: var(--muted); }
+
   section {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -95,10 +246,98 @@
     padding: 22px 24px;
     margin-bottom: 24px;
     box-shadow: var(--shadow);
-    scroll-margin-top: 156px;
+    scroll-margin-top: 84px;
   }
-  h2 { margin: 0 0 8px; font-size: 1.2rem; }
-  .lead { margin: 0 0 16px; color: var(--muted); font-size: 0.94rem; }
+
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 1.18rem;
+    letter-spacing: -0.01em;
+  }
+  .sec-tag {
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    background: var(--surface-alt);
+  }
+  .lead {
+    margin: 0 0 14px;
+    color: var(--muted);
+    font-size: 0.92rem;
+  }
+
+  /* Module Contract Meta Strip (Users / Entry / In-Out) */
+  .meta-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .meta-box {
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-size: 0.84rem;
+  }
+  .meta-box .meta-label {
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--primary);
+    margin-bottom: 3px;
+  }
+  .meta-box p {
+    margin: 0;
+    color: var(--text);
+  }
+
+  /* Interactive Controls */
+  .control-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .control-bar button {
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.83rem;
+    font-weight: 500;
+    transition: all 0.15s ease;
+  }
+  .control-bar button:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+  .control-bar button:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+  .control-bar button[aria-pressed="true"],
+  .control-bar button[aria-selected="true"] {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+  }
+
   .svg-wrap {
     overflow-x: auto;
     border: 1px solid var(--border);
@@ -106,17 +345,63 @@
     background: var(--surface-alt);
     padding: 12px;
   }
-  svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
-  .node-link { cursor: pointer; }
-  .node-link:hover rect, .node-link:focus-visible rect { stroke-width: 2.4; filter: brightness(1.04); }
-  .svg-label-bg { fill: var(--surface-alt); stroke: var(--border); stroke-width: 0.8; }
+  svg {
+    display: block;
+    margin: 0 auto;
+    max-width: 100%;
+    height: auto;
+  }
+  .node-link { cursor: pointer; text-decoration: none; }
+  .node-link rect { transition: stroke-width 0.15s ease, filter 0.15s ease; }
+  .node-link:hover rect, .node-link:focus-visible rect {
+    stroke-width: 2.5;
+    filter: brightness(1.04);
+  }
+  .node-link:focus-visible {
+    outline: none;
+  }
+  .node-link:focus-visible rect {
+    stroke: var(--primary);
+    stroke-width: 3;
+  }
+
+  .svg-label-bg {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 0.9;
+  }
   .svg-title { fill: var(--text); font-weight: 700; }
   .svg-sub { fill: var(--muted); }
+  .svg-link-cue { fill: var(--primary); font-weight: 600; }
+
+  .dimmed { opacity: 0.17; transition: opacity 0.18s ease; }
+  .active-layer { opacity: 1; transition: opacity 0.18s ease; }
+
+  .callout-box {
+    margin-top: 12px;
+    padding: 11px 14px;
+    border-radius: 9px;
+    background: var(--primary-soft);
+    border: 1px solid var(--primary);
+    font-size: 0.88rem;
+    color: var(--text);
+  }
+  .callout-warn {
+    background: var(--async-soft);
+    border-color: var(--async);
+  }
+
   .grid-2 {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
     gap: 14px;
-    margin-top: 16px;
+    margin-top: 14px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
   }
   .card {
     background: var(--surface-alt);
@@ -124,597 +409,1600 @@
     border-radius: 10px;
     padding: 14px 16px;
   }
-  .card h3 { margin: 0 0 6px; font-size: 0.98rem; }
-  .card p, .card li { font-size: 0.88rem; color: var(--muted); margin: 4px 0; }
-  .card ul { margin: 6px 0 0 18px; padding: 0; }
+  .card h3 {
+    margin: 0 0 6px;
+    font-size: 0.95rem;
+    color: var(--text);
+  }
+  .card p, .card li {
+    font-size: 0.86rem;
+    color: var(--muted);
+    margin: 4px 0;
+  }
+  .card ul {
+    margin: 6px 0 0 18px;
+    padding: 0;
+  }
+
+  /* Structured HTML Flow Bars for linear Startup/Shutdown sequences */
+  .flow-block { margin-top: 12px; }
+  .flow-title {
+    font-size: 0.9rem;
+    font-weight: 700;
+    margin: 0 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .flow-bar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+  }
+  .flow-step {
+    position: relative;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--primary);
+    border-radius: 9px;
+    padding: 11px 13px;
+    font-size: 0.84rem;
+  }
+  .flow-step.step-stop { border-top-color: var(--danger); }
+  .flow-step .step-num {
+    display: inline-block;
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    margin-bottom: 5px;
+  }
+  .flow-step.step-stop .step-num {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .flow-step strong {
+    display: block;
+    font-size: 0.88rem;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .flow-step p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.82rem;
+  }
+
   code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.84em;
-    background: var(--surface);
+    font-size: 0.83em;
+    background: var(--code-bg);
     border: 1px solid var(--border);
     padding: 1px 5px;
     border-radius: 4px;
     color: var(--text);
+    overflow-wrap: anywhere;
   }
+
   .badge {
     display: inline-block;
-    font-size: 0.76rem;
+    font-size: 0.74rem;
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
-    margin-right: 6px;
+    margin-right: 4px;
     vertical-align: middle;
+    white-space: nowrap;
   }
-  .b-blue { background: var(--accent-soft); color: var(--accent); }
-  .b-green { background: var(--green-soft); color: var(--green); }
-  .b-amber { background: var(--amber-soft); color: var(--amber); }
-  .b-purple { background: var(--purple-soft); color: var(--purple); }
-  .b-red { background: var(--red-soft); color: var(--red); }
-  .links { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.85rem; }
-  .links a { color: var(--accent); text-decoration: none; }
-  .links a:hover { text-decoration: underline; }
-  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.88rem; }
-  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
-  th { background: var(--surface-alt); }
-  .stepper { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-  .stepper button {
+  .b-blue { background: var(--primary-soft); color: var(--primary); }
+  .b-purple { background: var(--runtime-soft); color: var(--runtime); }
+  .b-green { background: var(--storage-soft); color: var(--storage); }
+  .b-amber { background: var(--async-soft); color: var(--async); }
+  .b-red { background: var(--danger-soft); color: var(--danger); }
+
+  .table-wrap {
+    overflow-x: auto;
+    margin-top: 14px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+    table-layout: auto;
+  }
+  th, td {
     border: 1px solid var(--border);
+    padding: 8px 10px;
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: break-word;
+  }
+  th {
     background: var(--surface-alt);
+    font-weight: 700;
     color: var(--text);
-    padding: 6px 12px;
-    border-radius: 8px;
-    cursor: pointer;
-    font-size: 0.84rem;
-    font-weight: 500;
   }
-  .stepper button[aria-pressed="true"] {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
+  td { color: var(--text); }
+  td.muted { color: var(--muted); }
+
+  .links {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    font-size: 0.83rem;
   }
-  .step-box {
-    margin-top: 12px;
-    padding: 12px 14px;
-    border-radius: 8px;
-    background: var(--accent-soft);
-    border: 1px solid var(--accent);
-    font-size: 0.9rem;
+  .links strong { color: var(--muted); }
+  .links a {
+    color: var(--primary);
+    text-decoration: none;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+  }
+  .links a:hover, .links a:focus-visible {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+    outline: none;
+  }
+  .links a:focus-visible { box-shadow: var(--focus-ring); }
+
+  .tab-panel[hidden] { display: none; }
+
+  footer {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 0 20px 32px;
+    font-size: 0.8rem;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
   }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">跳到正文架构图</a>
+
 <header>
   <div class="brand">
-    <h1>kvstore_server 架构总图（含主从异步复制）</h1>
-    <p>面向 Redis 6.0 客户端的 C++17 持久化 KV 服务：libco 协程网络池 + Moodycamel 风格 MPSC 分片队列 + RocksDB 4-CF Kvrocks 存储 + 主从异步复制</p>
+    <h1>kvstore_server 系统架构图 <span class="ver-pill">C++17 · As-Is</span></h1>
+    <p>Redis 6.0 (RESP2) 持久化 KV 服务 · libco 双线程池 + RocksDB 4-CF + 主从异步复制</p>
   </div>
-  <nav aria-label="章节导航">
-    <a href="#overview">1. 分层总图</a>
-    <a href="#handshake">2. 双线程池与协程交接</a>
-    <a href="#queue">3. MPSC 分片队列</a>
-    <a href="#storage">4. Kvrocks 存储编码</a>
-    <a href="#replication">5. 主从异步复制</a>
-    <a href="#lifecycle">6. 退出顺序与边界</a>
-  </nav>
+  <div class="header-controls">
+    <nav aria-label="架构章节导航">
+      <a href="#overview">1. 分层总图</a>
+      <a href="#handshake">2. 协程与批执行</a>
+      <a href="#queue">3. MPSC 队列</a>
+      <a href="#storage">4. 存储与锁</a>
+      <a href="#replication">5. 主从异步复制</a>
+      <a href="#lifecycle">6. 生命周期与依赖</a>
+    </nav>
+    <button id="theme-toggle" class="theme-btn" type="button" aria-label="切换浅色或深色主题" aria-pressed="false">
+      <span id="theme-icon" aria-hidden="true">◐</span>
+      <span id="theme-label">深色</span>
+    </button>
+  </div>
 </header>
 
-<main>
-  <!-- 1. Layered Overview -->
-  <section id="overview">
-    <h2>1. 系统分层总图与主链路</h2>
-    <p class="lead">
-      <strong>一句话结论：</strong><code>kvstore_server</code> 接收 Redis RESP2 TCP 连接，由 <code>libco</code> I/O 线程池解析命令并按 <code>Fnv1a64(key) % M</code> 写入对应 <code>MpscBlockQueue</code>，再由 1:1 绑定的 RocksDB 工作线程完成 Kvrocks 4-CF 持久化读写（附带 <code>PutLogData(WalOp)</code>）；同时由 <code>ReplicationManager</code> 独立后台线程完成 1 主多从 Checkpoint 全量复制与 WAL 逻辑 op 增量异步复制，不阻塞客户端 I/O 主链路。点击总图模块可跳转到对应详图。
+<main id="main-content">
+  <!-- Executive Summary (Pyramid Top) -->
+  <div class="hero-summary" role="region" aria-label="一句话架构结论">
+    <p>
+      <strong>一句话结论：</strong><code>kvstore_server</code> 面向 Redis 6.0 (RESP2) 客户端提供 <code>String</code>/<code>Hash</code>/<code>List</code>/<code>Set</code>/<code>ZSet</code> 持久化存储与一主多从异步复制；网络层由 <code>N</code> 个非 hook 的 <code>libco</code> I/O 线程负责收发与协议路由，调度层按 <code>Fnv1a64(key) % M</code> 将键操作串行化到 <code>M</code> 个 1:1 绑定的 RocksDB 分片线程，<strong>主请求在本地 <code>WriteBatch</code> 提交后即返回，绝不等待后台复制或归档 WAL 裁剪旁路</strong>。
     </p>
+    <div class="kpi-strip">
+      <div class="kpi-item">
+        <strong>协议与命令面</strong>
+        <span>RESP2 增量流式解析 · 26 核心数据命令 + 4 复制控制命令（见 <code>README.md</code>）</span>
+      </div>
+      <div class="kpi-item">
+        <strong>并发与所有权模型</strong>
+        <span><code>N</code> 个 <code>IoWorker</code> + <code>M</code> 个 <code>ShardExecutor</code> · 同 Key 天然单写者零 Key 锁</span>
+      </div>
+      <div class="kpi-item">
+        <strong>持久化与锁设计</strong>
+        <span>RocksDB 4 CF（<code>atomic_flush</code>）· 64 条纹共享锁 · 共享 256 MiB LRU Cache</span>
+      </div>
+      <div class="kpi-item">
+        <strong>复制与一致性边界</strong>
+        <span>Checkpoint 全量 + WAL 逻辑 Op 增量 · 从库默认只读（<code>-READONLY</code>）· 最终一致</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1. Layered Architecture Overview -->
+  <section id="overview">
+    <div class="sec-head">
+      <h2>1. 系统分层总图：模块边界、主链路与旁路故障面</h2>
+      <span class="sec-tag">架构边界层 · 点击节点下沉详图</span>
+    </div>
+    <p class="lead">
+      总图只保留模块职责、依赖方向、状态归属、同步主链路与异步/条件旁路交接点。可切换下方路径视角，快速判断<strong>主请求是否等待旁路</strong>以及各共享依赖故障时的影响；点击带箭头的非平凡模块即可跳至对应实现详图（纯协议编解码与薄路由直接附源码链接）。
+    </p>
+
+    <div class="control-bar" role="group" aria-label="总图路径高亮过滤">
+      <button type="button" class="ov-filter" data-lens="all" aria-pressed="true">全部视图</button>
+      <button type="button" class="ov-filter" data-lens="main" aria-pressed="false">主链路（读写同步等待）</button>
+      <button type="button" class="ov-filter" data-lens="cond" aria-pressed="false">条件分支（本地 / 只读 / 控制面 / PSYNC）</button>
+      <button type="button" class="ov-filter" data-lens="bypass" aria-pressed="false">后台旁路（异步复制 / WAL 裁剪）</button>
+    </div>
+
     <div class="svg-wrap">
-      <svg viewBox="0 0 1080 650" width="1080" height="650" role="img" aria-label="kvstore_server 分层架构总图">
+      <svg id="overview-svg" viewBox="0 0 1244 776" width="1244" height="776" role="img" aria-label="kvstore_server 系统分层架构总图">
         <defs>
-          <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--accent)"/>
+          <marker id="arr-primary" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)"/>
           </marker>
-          <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--green)"/>
+          <marker id="arr-runtime" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--runtime)"/>
           </marker>
-          <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--amber)"/>
+          <marker id="arr-storage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--storage)"/>
+          </marker>
+          <marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--async)"/>
+          </marker>
+          <marker id="arr-danger" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--danger)"/>
           </marker>
         </defs>
 
-        <!-- Layer bands (generous vertical spacing so inter-layer labels never collide with borders) -->
-        <rect x="16" y="14" width="1048" height="90" rx="10" fill="none" stroke="var(--muted)" stroke-dasharray="5 4"/>
-        <text x="28" y="34" font-size="12" font-weight="700" fill="var(--muted)">接入层 · 客户端与 Accept</text>
+        <!-- Layer Backgrounds (Semantic Groups) -->
+        <g id="ov-bands">
+          <!-- Band 1: Access & Process Entry -->
+          <rect x="16" y="14" width="790" height="98" rx="10" fill="none" stroke="var(--border-strong)" stroke-dasharray="5 4"/>
+          <text x="28" y="34" font-size="12" font-weight="700" fill="var(--muted)">接入与进程入口层 · TCP 接入、信号与启动编排</text>
 
-        <rect x="16" y="144" width="1048" height="126" rx="10" fill="none" stroke="var(--accent)" stroke-dasharray="5 4"/>
-        <text x="28" y="164" font-size="12" font-weight="700" fill="var(--accent)">网络与协议层 · libco I/O 线程池 (N 个 IoWorker，不开启全局 syscall hook)</text>
+          <!-- Top-right Legend Box -->
+          <rect x="928" y="14" width="300" height="98" rx="10" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2"/>
+          <text x="942" y="34" font-size="12" font-weight="700" class="svg-title">图例 · 等待关系与线型语义</text>
+          <line x1="942" y1="51" x2="982" y2="51" stroke="var(--primary)" stroke-width="2.2" marker-end="url(#arr-primary)"/>
+          <text x="990" y="55" font-size="11" class="svg-sub">主链路（请求同步等待结果）</text>
+          <line x1="942" y1="71" x2="982" y2="71" stroke="var(--runtime)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-runtime)"/>
+          <text x="990" y="75" font-size="11" class="svg-sub">条件调用（控制面/移交/可能阻塞）</text>
+          <line x1="942" y1="91" x2="982" y2="91" stroke="var(--async)" stroke-width="2" stroke-dasharray="8 3 2 3" marker-end="url(#arr-async)"/>
+          <text x="990" y="95" font-size="11" class="svg-sub">后台旁路（主请求不等待）</text>
 
-        <rect x="16" y="330" width="1048" height="114" rx="10" fill="none" stroke="var(--purple)" stroke-dasharray="5 4"/>
-        <text x="28" y="350" font-size="12" font-weight="700" fill="var(--purple)">调度与执行层 · MpscBlockQueue (M 条) + RocksDB 工作线程池 (M 个 Worker)</text>
+          <!-- Band 2: Network, Protocol & Routing -->
+          <rect x="16" y="152" width="790" height="158" rx="10" fill="none" stroke="var(--primary)" stroke-dasharray="5 4"/>
+          <text x="28" y="172" font-size="12" font-weight="700" fill="var(--primary)">网络、协议与路由层 · N 个 libco I/O 线程（禁用全局 syscall hook）</text>
 
-        <rect x="16" y="488" width="1048" height="144" rx="10" fill="none" stroke="var(--green)" stroke-dasharray="5 4"/>
-        <text x="28" y="508" font-size="12" font-weight="700" fill="var(--green)">存储与复制层 · StorageEngine (Kvrocks 编码) + RocksDB (4 CFs + Archived WAL) + ReplicationManager</text>
+          <!-- Band 3: Sharding & Execution -->
+          <rect x="16" y="378" width="790" height="122" rx="10" fill="none" stroke="var(--runtime)" stroke-dasharray="5 4"/>
+          <text x="28" y="398" font-size="12" font-weight="700" fill="var(--runtime)">分片调度与执行层 · M 条无锁 MPSC 队列与 1:1 RocksDB 工作线程</text>
 
-        <!-- Top Layer Nodes -->
-        <rect x="44" y="46" width="236" height="46" rx="8" fill="var(--surface)" stroke="var(--muted)" stroke-width="1.5"/>
-        <text x="162" y="66" text-anchor="middle" font-size="13" class="svg-title">Redis 客户端 / redis-cli</text>
-        <text x="162" y="83" text-anchor="middle" font-size="11" class="svg-sub">TCP + RESP2（支持 Pipeline）</text>
+          <!-- Band 4: Storage -->
+          <rect x="16" y="556" width="790" height="204" rx="10" fill="none" stroke="var(--storage)" stroke-dasharray="5 4"/>
+          <text x="28" y="576" font-size="12" font-weight="700" fill="var(--storage)">持久化存储层 · 仅 StorageEngine 门面接触 RocksDB（4-CF + 归档 WAL 裁剪）</text>
 
-        <a href="#handshake" class="node-link">
-          <rect x="368" y="46" width="286" height="46" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
-          <text x="511" y="66" text-anchor="middle" font-size="13" class="svg-title">Accept 线程 (src/server/server.cpp)</text>
-          <text x="511" y="83" text-anchor="middle" font-size="11" class="svg-sub">POSIX poll (2-fd) · 轮询分发 client fd</text>
-        </a>
+          <!-- Right Swimlane: Async Replication Bypass -->
+          <rect x="928" y="152" width="300" height="608" rx="10" fill="none" stroke="var(--async)" stroke-dasharray="6 4" stroke-width="1.3"/>
+          <text x="942" y="172" font-size="12" font-weight="700" fill="var(--async)">异步复制旁路 · ReplicationManager</text>
+          <text x="942" y="188" font-size="10.5" class="svg-sub">独立后台线程 · 主库写不等待从库 ACK</text>
+        </g>
 
-        <a href="#lifecycle" class="node-link">
-          <rect x="742" y="46" width="292" height="46" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.5"/>
-          <text x="888" y="66" text-anchor="middle" font-size="13" class="svg-title">CLI 入口与信号控制 (src/main.cpp)</text>
-          <text x="888" y="83" text-anchor="middle" font-size="11" class="svg-sub">SIGINT/SIGTERM -> 嵌套式优雅停机</text>
-        </a>
+        <!-- Layer 1 Nodes -->
+        <g id="layer-access" class="ov-group" data-group="main">
+          <rect x="30" y="46" width="196" height="52" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.5"/>
+          <text x="128" y="68" text-anchor="middle" font-size="13" class="svg-title">Redis 客户端</text>
+          <text x="128" y="86" text-anchor="middle" font-size="11" class="svg-sub">TCP / RESP2（含 Pipeline）</text>
 
-        <!-- IO Layer Nodes -->
-        <a href="#handshake" class="node-link">
-          <rect x="44" y="178" width="294" height="78" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
-          <text x="191" y="200" text-anchor="middle" font-size="13" class="svg-title">IoWorker 0 .. N-1 (src/server)</text>
-          <text x="191" y="218" text-anchor="middle" font-size="11" class="svg-sub">每连接协程 + Pipeline 按分片聚批 (≤256)</text>
-          <text x="191" y="235" text-anchor="middle" font-size="11" class="svg-sub">8B SBO 任务 + 复用 CoCond + 完成队列/Pipe</text>
-        </a>
+          <a href="#handshake" class="node-link">
+            <rect x="306" y="46" width="236" height="52" rx="8" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.5"/>
+            <text x="424" y="68" text-anchor="middle" font-size="13" class="svg-title">Accept 线程</text>
+            <text x="424" y="86" text-anchor="middle" font-size="11" class="svg-sub">POSIX poll · 轮询分发连接 fd</text>
+          </a>
 
-        <rect x="378" y="178" width="280" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
-        <text x="518" y="200" text-anchor="middle" font-size="13" class="svg-title">RespParser / RespEncoder</text>
-        <text x="518" y="218" text-anchor="middle" font-size="11" class="svg-sub">src/protocol/resp.h/.cpp（零 I/O 纯协议层）</text>
-        <text x="518" y="235" text-anchor="middle" font-size="11" class="svg-sub">分片解析 / Inline / 二进制安全 / 长度上限</text>
+          <a href="#lifecycle" class="node-link">
+            <rect x="572" y="46" width="220" height="52" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="682" y="68" text-anchor="middle" font-size="13" class="svg-title">进程入口 (src/main.cpp)</text>
+            <text x="682" y="86" text-anchor="middle" font-size="11" class="svg-sub">CLI 参数 / SIGINT 嵌套停机 →</text>
+          </a>
+        </g>
 
-        <rect x="698" y="178" width="336" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
-        <text x="866" y="200" text-anchor="middle" font-size="13" class="svg-title">CommandDispatcher (src/command)</text>
-        <text x="866" y="218" text-anchor="middle" font-size="11" class="svg-sub">零分配 CommandOp 分派 · 分片批执行 (D007)</text>
-        <text x="866" y="235" text-anchor="middle" font-size="11" fill="var(--green)">从库写拦截(-READONLY) | PSYNC detach 移交</text>
+        <!-- Layer 2 Nodes -->
+        <g id="layer-io" class="ov-group" data-group="main">
+          <a href="#handshake" class="node-link">
+            <rect x="30" y="186" width="256" height="92" rx="8" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.7"/>
+            <text x="158" y="206" text-anchor="middle" font-size="13" class="svg-title">IoWorker 0..N-1 (libco)</text>
+            <text x="158" y="223" text-anchor="middle" font-size="10.5" class="svg-sub">每连接协程 · Pipeline 按分片聚批 (≤256)</text>
+            <text x="158" y="240" text-anchor="middle" font-size="10.5" fill="var(--danger)">从库写短路 -READONLY · 控制面/PSYNC</text>
+            <text x="158" y="263" text-anchor="middle" font-size="10.5" class="svg-link-cue">查看协程与聚批时序详图 →</text>
+          </a>
 
-        <!-- Runtime Layer Nodes -->
-        <a href="#queue" class="node-link">
-          <rect x="44" y="362" width="440" height="68" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.6"/>
-          <text x="264" y="384" text-anchor="middle" font-size="13" class="svg-title">MpscBlockQueue 0 .. M-1 (src/runtime/mpsc_block_queue.h)</text>
-          <text x="264" y="402" text-anchor="middle" font-size="11" class="svg-sub">Moodycamel 风格每生产者分块无锁队列 · 单消费者运行期立即回收 Block</text>
-          <text x="264" y="418" text-anchor="middle" font-size="11" class="svg-sub">无 2M 数量上限 · seq_cst Dekker 防丢唤醒</text>
-        </a>
+          <rect x="316" y="186" width="210" height="92" rx="8" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.4"/>
+          <text x="421" y="208" text-anchor="middle" font-size="13" class="svg-title">RespParser / Encoder</text>
+          <text x="421" y="226" text-anchor="middle" font-size="11" class="svg-sub">纯协议层 · 零 I/O 与存储依赖</text>
+          <text x="421" y="243" text-anchor="middle" font-size="11" class="svg-sub">流式解析 / 长度上限 / 几何扩容</text>
+          <text x="421" y="263" text-anchor="middle" font-size="10.5" class="svg-sub">src/protocol/resp.h</text>
 
-        <a href="#queue" class="node-link">
-          <rect x="540" y="362" width="494" height="68" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.6"/>
-          <text x="787" y="384" text-anchor="middle" font-size="13" class="svg-title">ShardExecutor Worker 0 .. M-1 (src/runtime/shard_executor.cpp)</text>
-          <text x="787" y="402" text-anchor="middle" font-size="11" class="svg-sub">线程与分片队列严格 1:1 · Fnv1a64(key) % M 决定归属</text>
-          <text x="787" y="418" text-anchor="middle" font-size="11" fill="var(--green)">单 Key 天然单写者串行化（零 key 互斥锁）</text>
-        </a>
+          <rect x="556" y="186" width="236" height="92" rx="8" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.4"/>
+          <text x="674" y="208" text-anchor="middle" font-size="13" class="svg-title">CommandDispatcher</text>
+          <text x="674" y="226" text-anchor="middle" font-size="11" class="svg-sub">命令分类、is_write 标记与校验</text>
+          <text x="674" y="243" text-anchor="middle" font-size="11" class="svg-sub">kAdmin/kPsync 解析 · PING 本地执行</text>
+          <text x="674" y="263" text-anchor="middle" font-size="10.5" class="svg-sub">零复制依赖 · src/command</text>
+        </g>
 
-        <!-- Storage Layer Nodes -->
-        <a href="#storage" class="node-link">
-          <rect x="44" y="522" width="460" height="94" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.6"/>
-          <text x="274" y="544" text-anchor="middle" font-size="13" class="svg-title">StorageEngine 门面与 WAL/Checkpoint (src/storage)</text>
-          <text x="274" y="562" text-anchor="middle" font-size="11" class="svg-sub">64 条纹锁 + 无从库零锁写通知 · MultiGet/合并 WriteBatch (D007)</text>
-          <text x="274" y="579" text-anchor="middle" font-size="11" class="svg-sub">共享 LRU Cache/Bloom · KVOS 紧凑 WAL + Flush 即时裁剪 (D006)</text>
-          <text x="274" y="598" text-anchor="middle" font-size="11" fill="var(--amber)">延后项：后台 CompactionFilter 清理孤儿 subkey (D003) · 级联/自动选主 (D005)</text>
-        </a>
+        <!-- Layer 3 Nodes -->
+        <g id="layer-runtime" class="ov-group" data-group="main">
+          <a href="#queue" class="node-link">
+            <rect x="30" y="408" width="356" height="76" rx="8" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.7"/>
+            <text x="208" y="430" text-anchor="middle" font-size="13" class="svg-title">MpscBlockQueue 0..M-1</text>
+            <text x="208" y="448" text-anchor="middle" font-size="11" class="svg-sub">槽 0..N-1 供 IoWorker · 槽 N 专供从库重放</text>
+            <text x="208" y="468" text-anchor="middle" font-size="10.5" class="svg-link-cue">查看分块无锁回收与唤醒详图 →</text>
+          </a>
 
-        <a href="#replication" class="node-link">
-          <rect x="548" y="522" width="486" height="94" rx="8" fill="var(--surface)" stroke="var(--green)" stroke-width="1.6"/>
-          <text x="791" y="544" text-anchor="middle" font-size="13" class="svg-title">RocksDB (4 CFs, atomic_flush) + ReplicationManager</text>
-          <rect x="560" y="556" width="110" height="46" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
-          <text x="615" y="575" text-anchor="middle" font-size="11" class="svg-title">metadata CF</text>
-          <text x="615" y="591" text-anchor="middle" font-size="9.5" class="svg-sub">Meta + String</text>
+          <a href="#queue" class="node-link">
+            <rect x="430" y="408" width="362" height="76" rx="8" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.7"/>
+            <text x="611" y="430" text-anchor="middle" font-size="13" class="svg-title">ShardExecutor Worker 0..M-1</text>
+            <text x="611" y="448" text-anchor="middle" font-size="11" class="svg-sub">1:1 绑定队列 · Fnv1a64(key) % M 决定键归属</text>
+            <text x="611" y="468" text-anchor="middle" font-size="11" fill="var(--storage)">同 Key 客户端与复制重放严格串行（零 Key 锁）</text>
+          </a>
+        </g>
 
-          <rect x="678" y="556" width="110" height="46" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
-          <text x="733" y="575" text-anchor="middle" font-size="11" class="svg-title">default CF</text>
-          <text x="733" y="591" text-anchor="middle" font-size="9.5" class="svg-sub">复合结构 subkey</text>
+        <!-- Layer 4 Nodes (RocksDB encapsulated on Left; StorageEngine Facade on Right) -->
+        <g id="layer-storage" class="ov-group" data-group="main">
+          <a href="#storage" class="node-link">
+            <rect x="30" y="588" width="374" height="92" rx="8" fill="var(--surface)" stroke="var(--storage)" stroke-width="1.6"/>
+            <text x="217" y="609" text-anchor="middle" font-size="12.5" class="svg-title">RocksDB 私有实例 (4 CFs · atomic_flush · 共享 LRU)</text>
+            <rect x="40" y="620" width="83" height="48" rx="6" fill="var(--storage-soft)" stroke="var(--storage)"/>
+            <text x="81" y="640" text-anchor="middle" font-size="10.5" class="svg-title">metadata</text>
+            <text x="81" y="656" text-anchor="middle" font-size="9.5" class="svg-sub">Meta/String</text>
 
-          <rect x="796" y="556" width="110" height="46" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
-          <text x="851" y="575" text-anchor="middle" font-size="11" class="svg-title">zset_score CF</text>
-          <text x="851" y="591" text-anchor="middle" font-size="9.5" class="svg-sub">score 排序索引</text>
+            <rect x="129" y="620" width="83" height="48" rx="6" fill="var(--storage-soft)" stroke="var(--storage)"/>
+            <text x="170" y="640" text-anchor="middle" font-size="10.5" class="svg-title">default</text>
+            <text x="170" y="656" text-anchor="middle" font-size="9.5" class="svg-sub">复合 subkey</text>
 
-          <rect x="914" y="556" width="110" height="46" rx="6" fill="var(--amber-soft)" stroke="var(--amber)"/>
-          <text x="969" y="575" text-anchor="middle" font-size="11" class="svg-title">replication CF</text>
-          <text x="969" y="591" text-anchor="middle" font-size="9.5" class="svg-sub">repl_id/位点/ver</text>
-        </a>
+            <rect x="218" y="620" width="86" height="48" rx="6" fill="var(--storage-soft)" stroke="var(--storage)"/>
+            <text x="261" y="640" text-anchor="middle" font-size="10.5" class="svg-title">zset_score</text>
+            <text x="261" y="656" text-anchor="middle" font-size="9.5" class="svg-sub">score 索引</text>
 
-        <!-- Arrows placed cleanly in dedicated vertical gaps between bands -->
-        <line x1="280" y1="69" x2="364" y2="69" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
-        <rect x="292" y="48" width="60" height="17" rx="4" class="svg-label-bg"/>
-        <text x="322" y="60" text-anchor="middle" font-size="10" fill="var(--accent)">TCP 连接</text>
+            <rect x="310" y="620" width="84" height="48" rx="6" fill="var(--async-soft)" stroke="var(--async)"/>
+            <text x="352" y="640" text-anchor="middle" font-size="10.5" class="svg-title">replication</text>
+            <text x="352" y="656" text-anchor="middle" font-size="9.5" class="svg-sub">位点/ver下限</text>
+          </a>
 
-        <path d="M 480 92 L 480 124 L 191 124 L 191 174" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
-        <rect x="268" y="114" width="136" height="19" rx="4" class="svg-label-bg"/>
-        <text x="336" y="127" text-anchor="middle" font-size="10" font-weight="600" fill="var(--accent)">EnqueueClientFd(fd)</text>
+          <a href="#storage" class="node-link">
+            <rect x="438" y="588" width="354" height="156" rx="8" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.7"/>
+            <text x="615" y="610" text-anchor="middle" font-size="13" class="svg-title">StorageEngine 门面 (src/storage)</text>
+            <text x="615" y="630" text-anchor="middle" font-size="11" class="svg-sub">Kvrocks 5 种类型版本化编码 · O(1) DEL / 过期</text>
+            <text x="615" y="648" text-anchor="middle" font-size="11" class="svg-sub">64 条纹共享锁 · MultiGet / 合并 WriteBatch</text>
+            <text x="615" y="666" text-anchor="middle" font-size="11" class="svg-sub">统一封装 WAL/Checkpoint/切库与写通知</text>
+            <text x="615" y="688" text-anchor="middle" font-size="10.5" fill="var(--danger)">⚠️ RocksDB I/O 故障：数据命令 -ERR，PING 可用</text>
+            <text x="615" y="708" text-anchor="middle" font-size="10.5" fill="var(--async)">延后项：CompactionFilter 孤儿回收 (D003)</text>
+            <text x="615" y="728" text-anchor="middle" font-size="10.5" class="svg-link-cue">查看 4-CF、条纹锁与缓存/WAL 详图 →</text>
+          </a>
+        </g>
 
-        <line x1="338" y1="217" x2="374" y2="217" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrow)"/>
-        <line x1="658" y1="217" x2="694" y2="217" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrow)"/>
+        <!-- Storage Background Bypass: ArchivedWalTrimmer -->
+        <g id="layer-wal-trimmer" class="ov-group" data-group="bypass">
+          <a href="#storage" class="node-link">
+            <rect x="30" y="698" width="374" height="46" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
+            <text x="217" y="717" text-anchor="middle" font-size="11.5" class="svg-title">ArchivedWalTrimmer（Flush 后台回调旁路）</text>
+            <text x="217" y="734" text-anchor="middle" font-size="10" class="svg-sub">即时裁剪 archive/*.log；不阻塞主写，超前仅令滞后从库全量</text>
+          </a>
+          <line x1="217" y1="680" x2="217" y2="694" stroke="var(--async)" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arr-async)"/>
+        </g>
 
-        <!-- Downward enqueue path on left side (y=256..358) -->
-        <path d="M 140 256 L 140 358" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow)"/>
-        <rect x="30" y="286" width="224" height="20" rx="4" class="svg-label-bg"/>
-        <text x="142" y="300" text-anchor="middle" font-size="10" font-weight="600" fill="var(--accent)">按 key hash 入队（单 key / 多 key 扇出）</text>
+        <!-- Right Swimlane: ReplicationManager Nodes -->
+        <g id="layer-repl-control" class="ov-group" data-group="cond">
+          <a href="#replication" class="node-link">
+            <rect x="944" y="200" width="250" height="84" rx="8" fill="var(--surface)" stroke="var(--runtime)" stroke-width="1.5"/>
+            <text x="1069" y="220" text-anchor="middle" font-size="12.5" class="svg-title">角色控制与状态查询</text>
+            <text x="1069" y="238" text-anchor="middle" font-size="10.5" class="svg-sub">IsReplica / INFO / ROLE / REPLICAOF</text>
+            <text x="1069" y="255" text-anchor="middle" font-size="10" fill="var(--danger)">⚠️ REPLICAOF 同步 join 阻塞当前 IoWorker</text>
+            <text x="1069" y="272" text-anchor="middle" font-size="10" class="svg-sub">PSYNC 接收连接并移交独立线程</text>
+          </a>
+        </g>
 
-        <!-- Return completion path cleanly separated on right-to-mid corridor (y=298 -> x=290 -> y=260) -->
-        <path d="M 787 362 L 787 298 L 296 298 L 296 260" fill="none" stroke="var(--amber)" stroke-width="1.9" stroke-dasharray="6 4" marker-end="url(#arrow-amber)"/>
-        <rect x="352" y="286" width="420" height="20" rx="4" class="svg-label-bg"/>
-        <text x="562" y="300" text-anchor="middle" font-size="10" font-weight="600" fill="var(--amber)">回写路径：PostCompletion(shard_id) -> 完成队列 + Wakeup Pipe -> CoCond::Signal()</text>
+        <g id="layer-repl-bypass" class="ov-group" data-group="bypass">
+          <a href="#replication" class="node-link">
+            <rect x="944" y="382" width="250" height="100" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.6"/>
+            <text x="1069" y="403" text-anchor="middle" font-size="12.5" class="svg-title">从库同步线程 (RunReplicaLoop)</text>
+            <text x="1069" y="421" text-anchor="middle" font-size="10.5" class="svg-sub">连接主库 · 退避重连 100ms→2s</text>
+            <text x="1069" y="438" text-anchor="middle" font-size="10.5" class="svg-sub">Key 增量入槽 N（kNoOp 直写位点）</text>
+            <text x="1069" y="455" text-anchor="middle" font-size="10" fill="var(--danger)">⚠️ 全量切库持 64 锁短暂阻塞该从库</text>
+            <text x="1069" y="472" text-anchor="middle" font-size="10" class="svg-link-cue">查看复制协议与状态机详图 →</text>
+          </a>
 
-        <line x1="484" y1="396" x2="536" y2="396" stroke="var(--purple)" stroke-width="2" marker-end="url(#arrow)"/>
-        <text x="510" y="388" text-anchor="middle" font-size="10" fill="var(--purple)">出队</text>
+          <rect x="944" y="508" width="250" height="50" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.5"/>
+          <text x="1069" y="529" text-anchor="middle" font-size="12" class="svg-title">对端 Master / Replica 节点</text>
+          <text x="1069" y="546" text-anchor="middle" font-size="10" class="svg-sub">复用 RESP 端口 · 二进制帧与 CRC32</text>
 
-        <!-- Storage write path cleanly routed in y=444..488 corridor -->
-        <path d="M 650 430 L 650 465 L 274 465 L 274 518" fill="none" stroke="var(--green)" stroke-width="2" marker-end="url(#arrow-green)"/>
-        <rect x="392" y="454" width="154" height="20" rx="4" class="svg-label-bg"/>
-        <text x="469" y="468" text-anchor="middle" font-size="10" font-weight="600" fill="var(--green)">同步读写 / 原子 WriteBatch</text>
+          <a href="#replication" class="node-link">
+            <rect x="944" y="584" width="250" height="104" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.6"/>
+            <text x="1069" y="605" text-anchor="middle" font-size="12.5" class="svg-title">FeedSession (主库, 1线程/从库)</text>
+            <text x="1069" y="623" text-anchor="middle" font-size="10.5" class="svg-sub">已从 IoWorker detach · 最多 64 从库</text>
+            <text x="1069" y="640" text-anchor="middle" font-size="10.5" class="svg-sub">Checkpoint 全量 + WalStream 增量</text>
+            <text x="1069" y="657" text-anchor="middle" font-size="10" fill="var(--storage)">断链/停摆仅延迟从库，不影响主写</text>
+            <text x="1069" y="675" text-anchor="middle" font-size="10" class="svg-link-cue">查看双路径数据流详图 →</text>
+          </a>
 
-        <line x1="504" y1="569" x2="544" y2="569" stroke="var(--green)" stroke-width="2" marker-end="url(#arrow-green)"/>
+          <rect x="944" y="702" width="250" height="44" rx="7" fill="var(--surface)" stroke="var(--async)" stroke-dasharray="4 3"/>
+          <text x="1069" y="721" text-anchor="middle" font-size="10.5" class="svg-title">故障恢复边界（最终一致）</text>
+          <text x="1069" y="737" text-anchor="middle" font-size="10" class="svg-sub">断链按位点续传 · WAL 断洞自动回退全量</text>
+
+          <!-- Vertical TCP links inside right swimlane -->
+          <line x1="1069" y1="482" x2="1069" y2="504" stroke="var(--async)" stroke-width="1.9" stroke-dasharray="6 3 2 3" marker-end="url(#arr-async)" marker-start="url(#arr-async)"/>
+          <line x1="1069" y1="584" x2="1069" y2="562" stroke="var(--async)" stroke-width="1.9" stroke-dasharray="6 3 2 3" marker-end="url(#arr-async)" marker-start="url(#arr-async)"/>
+        </g>
+
+        <!-- Main Synchronous Request Path Edges -->
+        <g id="edges-main" class="ov-group" data-group="main">
+          <!-- Client -> Accept -->
+          <line x1="226" y1="72" x2="302" y2="72" stroke="var(--primary)" stroke-width="2.1" marker-end="url(#arr-primary)"/>
+          <rect x="234" y="51" width="60" height="17" rx="4" class="svg-label-bg"/>
+          <text x="264" y="63" text-anchor="middle" font-size="10" font-weight="600" fill="var(--primary)">TCP 连接</text>
+
+          <!-- Accept -> IoWorker -->
+          <path d="M 424 98 L 424 130 L 158 130 L 158 182" fill="none" stroke="var(--primary)" stroke-width="2.1" marker-end="url(#arr-primary)"/>
+          <rect x="220" y="120" width="144" height="19" rx="4" class="svg-label-bg"/>
+          <text x="292" y="133" text-anchor="middle" font-size="10" font-weight="600" fill="var(--primary)">轮询分发 client fd</text>
+
+          <!-- IoWorker -> RespParser -> CommandDispatcher -->
+          <line x1="286" y1="232" x2="312" y2="232" stroke="var(--primary)" stroke-width="1.9" marker-end="url(#arr-primary)"/>
+          <line x1="526" y1="232" x2="552" y2="232" stroke="var(--primary)" stroke-width="1.9" marker-end="url(#arr-primary)"/>
+
+          <!-- IoWorker -> MpscBlockQueue -->
+          <path d="M 122 278 L 122 404" fill="none" stroke="var(--primary)" stroke-width="2.1" marker-end="url(#arr-primary)"/>
+          <rect x="24" y="330" width="196" height="20" rx="4" class="svg-label-bg"/>
+          <text x="122" y="344" text-anchor="middle" font-size="10" font-weight="600" fill="var(--primary)">按 key hash 入队（同步挂起）</text>
+
+          <!-- MpscBlockQueue -> ShardExecutor -->
+          <line x1="386" y1="446" x2="426" y2="446" stroke="var(--runtime)" stroke-width="2.1" marker-end="url(#arr-runtime)"/>
+          <text x="406" y="437" text-anchor="middle" font-size="10" font-weight="600" fill="var(--runtime)">出队</text>
+
+          <!-- ShardExecutor -> IoWorker completion return -->
+          <path d="M 611 408 L 611 340 L 236 340 L 236 282" fill="none" stroke="var(--storage)" stroke-width="2" marker-end="url(#arr-storage)"/>
+          <rect x="278" y="330" width="292" height="20" rx="4" class="svg-label-bg"/>
+          <text x="424" y="344" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">回写完成：完成队列 + Wakeup Pipe → 唤醒返回</text>
+
+          <!-- ShardExecutor -> StorageEngine (straight down) -->
+          <path d="M 556 484 L 556 584" fill="none" stroke="var(--storage)" stroke-width="2.1" marker-end="url(#arr-storage)"/>
+          <rect x="442" y="517" width="228" height="20" rx="4" class="svg-label-bg"/>
+          <text x="556" y="531" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">同步批读 / 原子 WriteBatch（提交即返）</text>
+
+          <!-- StorageEngine -> RocksDB (encapsulated left arrow) -->
+          <line x1="438" y1="634" x2="408" y2="634" stroke="var(--storage)" stroke-width="2.1" marker-end="url(#arr-storage)"/>
+        </g>
+
+        <!-- Conditional / Control-Plane Edges (Owned by IoWorker, NOT CommandDispatcher) -->
+        <g id="edges-cond" class="ov-group" data-group="cond">
+          <!-- IoWorker -> Replication Control via dedicated Band 2 bottom rail (y=294, zero crossing) -->
+          <path d="M 272 278 L 272 294 L 856 294 L 856 236 L 940 236" fill="none" stroke="var(--runtime)" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-runtime)"/>
+          <rect x="802" y="214" width="128" height="38" rx="4" class="svg-label-bg"/>
+          <text x="866" y="229" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--runtime)">IoWorker 查只读</text>
+          <text x="866" y="244" text-anchor="middle" font-size="9.5" fill="var(--danger)">REPLICAOF / INFO</text>
+
+          <!-- PSYNC socket handoff down outer-right rail inside swimlane -->
+          <path d="M 1194 258 L 1214 258 L 1214 630 L 1198 630" fill="none" stroke="var(--runtime)" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-runtime)"/>
+          <rect x="1084" y="324" width="122" height="20" rx="4" class="svg-label-bg"/>
+          <text x="1145" y="338" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--runtime)">PSYNC detach 移交 fd</text>
+        </g>
+
+        <!-- Async Replication Bypass Cross-Boundary Edges (Always via ShardExecutor or StorageEngine Facade) -->
+        <g id="edges-bypass" class="ov-group" data-group="bypass">
+          <!-- Replica thread -> ShardExecutor (key incremental replay via producer slot N) -->
+          <path d="M 944 432 L 796 432" fill="none" stroke="var(--async)" stroke-width="2" stroke-dasharray="8 3 2 3" marker-end="url(#arr-async)"/>
+          <rect x="806" y="412" width="126" height="34" rx="4" class="svg-label-bg"/>
+          <text x="869" y="427" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--async)">Key 增量 WalOp</text>
+          <text x="869" y="440" text-anchor="middle" font-size="9" class="svg-sub">入队 Shard 槽 N</text>
+
+          <!-- Replica thread -> StorageEngine Facade (full sync swap + kNoOp direct apply) -->
+          <path d="M 944 466 L 866 466 L 866 527 L 752 527 L 752 584" fill="none" stroke="var(--async)" stroke-width="1.9" stroke-dasharray="8 3 2 3" marker-end="url(#arr-async)"/>
+          <rect x="706" y="516" width="176" height="21" rx="4" class="svg-label-bg"/>
+          <text x="794" y="530" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--async)">切库(64锁) / kNoOp 直写位点</text>
+
+          <!-- StorageEngine Facade -> FeedSession (async Checkpoint / WalStream / WaitForWriteAfter) -->
+          <path d="M 792 634 L 940 634" fill="none" stroke="var(--async)" stroke-width="2" stroke-dasharray="8 3 2 3" marker-end="url(#arr-async)"/>
+          <rect x="802" y="614" width="130" height="34" rx="4" class="svg-label-bg"/>
+          <text x="867" y="629" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--async)">Checkpoint / WalStream</text>
+          <text x="867" y="642" text-anchor="middle" font-size="9" class="svg-sub">写通知唤醒(无从零锁)</text>
+        </g>
       </svg>
     </div>
 
+    <div id="ov-lens-note" class="callout-box" aria-live="polite">
+      <strong>全部视图：</strong>客户端读/写主链路仅同步等待本地 <code>ShardExecutor → RocksDB</code>，提交即返回；<code>FeedSession</code> 异步复制与 <code>ArchivedWalTrimmer</code> 均运行在独立旁路。唯一会阻塞同 <code>IoWorker</code> 兄弟连接的管理路径是运行期 <code>REPLICAOF</code> / <code>REPLICAOF NO ONE</code>（见 D005 TODO）。
+    </div>
+
+    <!-- Verified Failure Surface Matrix -->
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>共享依赖 / 旁路</th>
+            <th>主请求是否等待</th>
+            <th>已核实的故障或边界表现</th>
+            <th>对请求成功、完整性与数据新鲜度的影响</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RocksDB 存储引擎</strong></td>
+            <td><span class="badge b-blue">同步等待</span></td>
+            <td>磁盘满 / I/O 错误 / 损坏元数据记录</td>
+            <td>所有数据读写返回 <code>-ERR &lt;io error&gt;</code>；单条 <code>WriteBatch</code> 保证无半写；纯本地 <code>PING</code> 仍正常返回 <code>+PONG</code>。</td>
+          </tr>
+          <tr>
+            <td><strong>主从复制旁路 (<code>FeedSession</code> / <code>RunReplicaLoop</code>)</strong></td>
+            <td><span class="badge b-amber">主写不等待</span></td>
+            <td>网络断开、从库崩溃或复制滞后</td>
+            <td>主库写请求照常成功；从库可读但数据新鲜度滞后；重连后按 <code>replication CF</code> 位点续传，崩溃恢复不重复执行非幂等写（如 <code>INCRBY</code>/<code>LPUSH</code>）。</td>
+          </tr>
+          <tr>
+            <td><strong>归档 WAL 裁剪 (<code>ArchivedWalTrimmer</code>)</strong></td>
+            <td><span class="badge b-amber">后台 Flush 旁路</span></td>
+            <td>写突发触发即时裁剪，删掉滞后从库所需旧 WAL</td>
+            <td>主库写入与延迟不受影响；<code>WalStream</code> 严格校验序列连续性，发现断洞立即发 <code>kResyncRequired</code>，从库自动回退 Checkpoint 全量同步。</td>
+          </tr>
+          <tr>
+            <td><strong>从库全量切库 (<code>SwapFromCheckpoint</code>)</strong></td>
+            <td><span class="badge b-amber">仅阻塞该从库</span></td>
+            <td>切库时获取全部 64 条纹独占锁并原子替换目录</td>
+            <td>该从库并发读短暂阻塞至目录切换完成；若校验或重开失败，自动回滚至 <code>.old</code> 目录（启动时 <code>CleanupTransientDirs</code> 兜底恢复）。</td>
+          </tr>
+          <tr>
+            <td><strong>从库写门控 (<code>IsReplica()</code>)</strong></td>
+            <td><span class="badge b-purple">条件短路</span></td>
+            <td>向从库发送写命令（含 <code>--replicaof</code> 启动瞬间）</td>
+            <td><code>IoWorker</code> 直接短路返回 <code>-READONLY</code>，不进入 <code>ShardExecutor</code> 或 RocksDB，防止主从分叉。</td>
+          </tr>
+          <tr>
+            <td><strong>运行期拓扑切换 (<code>REPLICAOF</code>)</strong></td>
+            <td><span class="badge b-red">同步阻塞该 IoWorker</span></td>
+            <td><code>REPLICAOF host port</code> 同步 <code>join</code> 活跃复制线程；<code>REPLICAOF NO ONE</code> 另调 <code>ResetReplId</code>（短暂持 64 锁）</td>
+            <td>切换期间阻塞同一 <code>IoWorker</code> 的兄弟连接；并发切换在 <code>control_mu</code> 串行；其余 <code>N-1</code> 个 <code>IoWorker</code> 仅在 <code>ResetReplId</code> 切锁瞬间受短暂影响（D005 TODO）。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <div class="links">
-      <strong>源码与决策入口：</strong>
+      <strong>总图源码与决策入口：</strong>
       <a href="AGENTS.md">AGENTS.md</a>
       <a href="DECISIONS.md">DECISIONS.md</a>
-      <a href="docs/v1-implementation-plan.md">docs/v1-implementation-plan.md</a>
+      <a href="README.md">README.md</a>
       <a href="src/main.cpp">src/main.cpp</a>
+      <a href="src/protocol/resp.h">src/protocol/resp.h</a>
+      <a href="src/command/dispatcher.h">src/command/dispatcher.h</a>
       <a href="src/server/server.cpp">src/server/server.cpp</a>
-      <a href="src/storage/storage_engine.h">src/storage/storage_engine.h</a>
     </div>
   </section>
 
-  <!-- 2. Dual Thread Pool & Coroutine Handshake -->
+  <!-- 2. Deep Dive A: Dual Thread Pool Pipeline & libco Coroutine Handshake -->
   <section id="handshake">
-    <h2>2. 双线程池与 libco 协程交接时序</h2>
-    <p class="lead">
-      <strong>使用者与场景：</strong>TCP 客户端在单个连接上发送单 key 命令或 pipeline / 多 key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）。由于 <code>libco</code> 的 <code>CoCond</code> 严格限制单线程内使用，跨线程完成通知通过 <code>IoWorker</code> 自有的完成队列与非阻塞 wakeup pipe 完成，避免在 RocksDB 线程上触碰协程调度器，也避免 I/O 线程被磁盘读写阻塞。
-    </p>
-    <div class="stepper" role="group" aria-label="请求步骤高亮">
-      <button type="button" data-step="0" aria-pressed="true">全部步骤</button>
-      <button type="button" data-step="1" aria-pressed="false">① 收包与解析</button>
-      <button type="button" data-step="2" aria-pressed="false">② 分片投递与挂起</button>
-      <button type="button" data-step="3" aria-pressed="false">③ RocksDB 执行与回传</button>
-      <button type="button" data-step="4" aria-pressed="false">④ 唤醒协程与刷写响应</button>
+    <div class="sec-head">
+      <h2>2. 详图 A：双线程池流水线聚批与 libco 协程交接时序</h2>
+      <span class="sec-tag">非平凡机制 · 跨线程交接与 RC11 内存序</span>
     </div>
+    <div class="meta-strip">
+      <div class="meta-box">
+        <div class="meta-label">使用者与场景</div>
+        <p>TCP 客户端在单连接上发送单条命令、深度 Pipeline（≤256 条）或多 Key 命令（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">入口与约束</div>
+        <p><code>IoWorker::ConnectionCoroutine</code>（非阻塞 socket + 持久 <code>co::FdWatcher</code>，严禁启用全局 syscall hook）。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">输入 → 输出</div>
+        <p>原始 TCP 字节流 → 严格按请求到达顺序拼接的 RESP2 响应字节流（遇 <code>PSYNC</code> 则刷出前置响应后 <code>detach</code> 移交 fd）。</p>
+      </div>
+    </div>
+
+    <div class="control-bar" role="group" aria-label="时序步骤高亮">
+      <button type="button" class="seq-btn" data-step="0" aria-pressed="true">全部步骤</button>
+      <button type="button" class="seq-btn" data-step="1" aria-pressed="false">① 收包与窗口切分</button>
+      <button type="button" class="seq-btn" data-step="2" aria-pressed="false">② 按分片聚批与挂起</button>
+      <button type="button" class="seq-btn" data-step="3" aria-pressed="false">③ 分片批执行</button>
+      <button type="button" class="seq-btn" data-step="4" aria-pressed="false">④ 完成回传与 RC11 屏障</button>
+      <button type="button" class="seq-btn" data-step="5" aria-pressed="false">⑤ 唤醒与保序刷写</button>
+    </div>
+
     <div class="svg-wrap">
-      <svg id="seq-svg" viewBox="0 0 1040 385" width="1040" height="385" role="img" aria-label="双线程池与 libco 协程交互时序图">
+      <svg id="seq-svg" viewBox="0 0 1120 468" width="1120" height="468" role="img" aria-label="双线程池流水线聚批与 libco 协程交接时序图">
         <defs>
-          <marker id="seq-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--accent)"/>
+          <marker id="s-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)"/>
           </marker>
-          <marker id="seq-ret" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--green)"/>
+          <marker id="s-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--runtime)"/>
+          </marker>
+          <marker id="s-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--storage)"/>
           </marker>
         </defs>
+
         <!-- Lifelines -->
-        <rect x="20" y="16" width="180" height="38" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/>
-        <text x="110" y="39" text-anchor="middle" font-size="12" class="svg-title">Connection 协程 (IO i)</text>
-        <line x1="110" y1="54" x2="110" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+        <g id="seq-lifelines">
+          <rect x="18" y="14" width="184" height="40" rx="7" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.4"/>
+          <text x="110" y="32" text-anchor="middle" font-size="11.5" class="svg-title">Connection 协程</text>
+          <text x="110" y="46" text-anchor="middle" font-size="10" class="svg-sub">IoWorker 线程 i</text>
+          <line x1="110" y1="54" x2="110" y2="452" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
 
-        <rect x="270" y="16" width="190" height="38" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/>
-        <text x="365" y="39" text-anchor="middle" font-size="12" class="svg-title">Dispatcher 协程 (IO i)</text>
-        <line x1="365" y1="54" x2="365" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+          <rect x="238" y="14" width="184" height="40" rx="7" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.4"/>
+          <text x="330" y="32" text-anchor="middle" font-size="11.5" class="svg-title">Dispatcher 协程</text>
+          <text x="330" y="46" text-anchor="middle" font-size="10" class="svg-sub">同一 IoWorker 线程 i</text>
+          <line x1="330" y1="54" x2="330" y2="452" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
 
-        <rect x="530" y="16" width="190" height="38" rx="6" fill="var(--purple-soft)" stroke="var(--purple)"/>
-        <text x="625" y="39" text-anchor="middle" font-size="12" class="svg-title">MpscBlockQueue (Shard s)</text>
-        <line x1="625" y1="54" x2="625" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+          <rect x="460" y="14" width="184" height="40" rx="7" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.4"/>
+          <text x="552" y="32" text-anchor="middle" font-size="11.5" class="svg-title">MpscBlockQueue</text>
+          <text x="552" y="46" text-anchor="middle" font-size="10" class="svg-sub">Shard s · 槽 producer=i</text>
+          <line x1="552" y1="54" x2="552" y2="452" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
 
-        <rect x="790" y="16" width="220" height="38" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
-        <text x="900" y="39" text-anchor="middle" font-size="12" class="svg-title">RocksDB Worker s + Storage</text>
-        <line x1="900" y1="54" x2="900" y2="366" stroke="var(--muted)" stroke-dasharray="4 4"/>
+          <rect x="682" y="14" width="188" height="40" rx="7" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.4"/>
+          <text x="776" y="32" text-anchor="middle" font-size="11.5" class="svg-title">ShardExecutor Worker s</text>
+          <text x="776" y="46" text-anchor="middle" font-size="10" class="svg-sub">RocksDB 工作线程 s</text>
+          <line x1="776" y1="54" x2="776" y2="452" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
 
-        <!-- Step 1 -->
+          <rect x="908" y="14" width="194" height="40" rx="7" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.4"/>
+          <text x="1005" y="32" text-anchor="middle" font-size="11.5" class="svg-title">StorageEngine / RocksDB</text>
+          <text x="1005" y="46" text-anchor="middle" font-size="10" class="svg-sub">64 条纹共享锁 + 批读写</text>
+          <line x1="1005" y1="54" x2="1005" y2="452" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+        </g>
+
+        <!-- Step 1: Read & Window Split -->
         <g class="seq-step" data-s="1">
-          <rect x="40" y="74" width="140" height="38" rx="6" fill="var(--surface)" stroke="var(--accent)"/>
-          <text x="110" y="91" text-anchor="middle" font-size="11" class="svg-title">① read + FdWatcher</text>
-          <text x="110" y="105" text-anchor="middle" font-size="10" class="svg-sub">RespParser::TryPop()</text>
+          <rect x="10" y="70" width="200" height="52" rx="7" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.4"/>
+          <text x="110" y="88" text-anchor="middle" font-size="10.2" class="svg-title">① ::read + FdWatcher::waitRead</text>
+          <text x="110" y="102" text-anchor="middle" font-size="9.8" class="svg-sub">RespParser::TryPop (≤256 条)</text>
+          <text x="110" y="115" text-anchor="middle" font-size="9.2" fill="var(--runtime)">Classify 切分单Key窗 / 屏障命令</text>
         </g>
 
-        <!-- Step 2 -->
+        <!-- Step 2: Shard Batch Submit & Suspend -->
         <g class="seq-step" data-s="2">
-          <line x1="110" y1="142" x2="620" y2="142" stroke="var(--accent)" stroke-width="2" marker-end="url(#seq-arr)"/>
-          <rect x="172" y="119" width="388" height="19" rx="4" class="svg-label-bg"/>
-          <text x="366" y="132" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">② Submit(producer=i, shard=Fnv1a64(key)%M, task + &amp;PendingRequest)</text>
-          <rect x="34" y="154" width="152" height="32" rx="6" fill="var(--amber-soft)" stroke="var(--amber)"/>
-          <text x="110" y="174" text-anchor="middle" font-size="11" font-weight="600" fill="var(--amber)">reply_cond.Timedwait(-1)</text>
+          <line x1="110" y1="156" x2="546" y2="156" stroke="var(--primary)" stroke-width="2" marker-end="url(#s-blue)"/>
+          <rect x="148" y="133" width="366" height="19" rx="4" class="svg-label-bg"/>
+          <text x="331" y="146" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--primary)">② 按 Shard 聚批提交 ≤M 个 8B SBO 任务 (ShardBatchTaskCtx*)</text>
+
+          <rect x="22" y="168" width="176" height="40" rx="7" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
+          <text x="110" y="185" text-anchor="middle" font-size="11" font-weight="700" fill="var(--async)">reply_cond.Timedwait(-1)</text>
+          <text x="110" y="199" text-anchor="middle" font-size="9.5" class="svg-sub">协程栈帧驻留（零请求级堆分配）</text>
         </g>
 
-        <!-- Step 3 -->
+        <!-- Step 3: Shard Batch Execution -->
         <g class="seq-step" data-s="3">
-          <line x1="625" y1="204" x2="895" y2="204" stroke="var(--accent)" stroke-width="2" marker-end="url(#seq-arr)"/>
-          <rect x="692" y="182" width="144" height="18" rx="4" class="svg-label-bg"/>
-          <text x="764" y="195" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">③ WaitDequeue 取出任务</text>
-          <rect x="812" y="214" width="176" height="36" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
-          <text x="900" y="230" text-anchor="middle" font-size="11" class="svg-title">StorageEngine 同步读写</text>
-          <text x="900" y="243" text-anchor="middle" font-size="10" class="svg-sub">结果写入 stack reply 缓冲</text>
-          <line x1="900" y1="276" x2="370" y2="276" stroke="var(--green)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#seq-ret)"/>
-          <rect x="444" y="253" width="382" height="19" rx="4" class="svg-label-bg"/>
-          <text x="635" y="266" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">completions_.Enqueue(producer=s, &amp;req) + 合并写 wakeup_fds[1]</text>
+          <line x1="552" y1="226" x2="770" y2="226" stroke="var(--runtime)" stroke-width="2" marker-end="url(#s-purple)"/>
+          <rect x="596" y="205" width="130" height="18" rx="4" class="svg-label-bg"/>
+          <text x="661" y="217" text-anchor="middle" font-size="10" font-weight="600" fill="var(--runtime)">③ WaitDequeue 出队</text>
+
+          <line x1="776" y1="252" x2="999" y2="252" stroke="var(--storage)" stroke-width="2" marker-end="url(#s-green)"/>
+          <rect x="802" y="232" width="174" height="18" rx="4" class="svg-label-bg"/>
+          <text x="889" y="244" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">ExecuteSingleKeyShardBatch</text>
+
+          <rect x="914" y="262" width="182" height="44" rx="7" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.4"/>
+          <text x="1005" y="279" text-anchor="middle" font-size="10.5" class="svg-title">同类合并 MultiGet / WriteBatch</text>
+          <text x="1005" y="294" text-anchor="middle" font-size="9.5" class="svg-sub">结果直写协程栈 replies[k]</text>
         </g>
 
-        <!-- Step 4 -->
+        <!-- Step 4: Completion Post & RC11 Fence -->
         <g class="seq-step" data-s="4">
-          <line x1="365" y1="312" x2="115" y2="312" stroke="var(--green)" stroke-width="2" marker-end="url(#seq-ret)"/>
-          <rect x="130" y="290" width="222" height="18" rx="4" class="svg-label-bg"/>
-          <text x="241" y="303" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">④ --req.remaining == 0 -> cond->Signal()</text>
-          <rect x="34" y="324" width="152" height="36" rx="6" fill="var(--green-soft)" stroke="var(--green)"/>
-          <text x="110" y="340" text-anchor="middle" font-size="11" class="svg-title">WriteAll + waitWrite</text>
-          <text x="110" y="353" text-anchor="middle" font-size="10" class="svg-sub">批量刷出 pipeline 响应</text>
+          <line x1="776" y1="336" x2="336" y2="336" stroke="var(--storage)" stroke-width="2" stroke-dasharray="6 3" marker-end="url(#s-green)"/>
+          <rect x="346" y="312" width="420" height="20" rx="4" class="svg-label-bg"/>
+          <text x="556" y="325" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">④ PostCompletion: completions_.Enqueue(s, &amp;req) + 写 wakeup_fds_[1]</text>
+
+          <rect x="226" y="348" width="208" height="48" rx="7" fill="var(--surface)" stroke="var(--danger)" stroke-width="1.4"/>
+          <text x="330" y="365" text-anchor="middle" font-size="10.5" class="svg-title">DrainPipe → pending=false(seq_cst)</text>
+          <text x="330" y="379" text-anchor="middle" font-size="10" font-weight="700" fill="var(--danger)">atomic_thread_fence(seq_cst)</text>
+          <text x="330" y="391" text-anchor="middle" font-size="9" class="svg-sub">GenMC RC11/ARMv8 验证防丢唤醒</text>
+        </g>
+
+        <!-- Step 5: Signal & Ordered Flush -->
+        <g class="seq-step" data-s="5">
+          <line x1="330" y1="416" x2="116" y2="416" stroke="var(--storage)" stroke-width="2" marker-end="url(#s-green)"/>
+          <rect x="130" y="396" width="186" height="18" rx="4" class="svg-label-bg"/>
+          <text x="223" y="408" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">⑤ --remaining==0 → cond-&gt;Signal()</text>
+
+          <rect x="22" y="424" width="176" height="34" rx="7" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.4"/>
+          <text x="110" y="439" text-anchor="middle" font-size="10.5" class="svg-title">按到达序拼接 out_buf</text>
+          <text x="110" y="452" text-anchor="middle" font-size="9.5" class="svg-sub">WriteAll + FdWatcher::waitWrite</text>
         </g>
       </svg>
     </div>
-    <div id="step-desc" class="step-box">
-      <strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code>、8 字节 SBO 任务上下文与输出缓冲可直接复用在协程栈上（零请求级堆分配）；连续 pipeline 窗口（至多 256 条）按分片聚批投递（最多 <code>M</code> 个任务、单次挂起）并由 RocksDB 线程合并为 <code>MultiGet</code> / 合并 <code>WriteBatch</code>，全部回传后按原请求顺序刷出响应。
+
+    <div id="seq-desc" class="callout-box" aria-live="polite">
+      <strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardBatchTaskCtx</code>（8 字节指针捕获）和 <code>batch_replies</code> 均可零堆分配复用。
     </div>
-  </section>
 
-  <!-- 3. MPSC Block Queue -->
-  <section id="queue">
-    <h2>3. Moodycamel 风格 MPSC 分片队列机制</h2>
-    <p class="lead">
-      参考 <code>/Users/ginobili/code/self/cpp_util/concurrent_queue/include/concurrent_queue/simple_concurrent_queue.h</code>，针对常驻多分片服务端实现于 <code>src/runtime/mpsc_block_queue.h</code>。同时用于两个方向：① <code>IoWorker -> RocksDB Shard</code>（生产者数 = <code>io_threads</code>）；② <code>RocksDB Shard -> IoWorker</code> 完成回报（生产者数 = <code>rocksdb_threads</code>）。
-    </p>
-    <div class="svg-wrap">
-      <svg viewBox="0 0 1040 230" width="1040" height="230" role="img" aria-label="MpscBlockQueue 内部结构与块回收">
-        <defs>
-          <marker id="q-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--purple)"/>
-          </marker>
-        </defs>
-        <rect x="20" y="20" width="210" height="84" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.5"/>
-        <text x="125" y="42" text-anchor="middle" font-size="12" class="svg-title">ProducerSubQueue[0]</text>
-        <text x="125" y="60" text-anchor="middle" font-size="11" class="svg-sub">写端 cache line: tail_block/slot</text>
-        <text x="125" y="76" text-anchor="middle" font-size="11" class="svg-sub">读端 cache line: head_block/slot</text>
-        <text x="125" y="93" text-anchor="middle" font-size="10" fill="var(--green)">显式 producer_id = 0（无 thread_local）</text>
-
-        <rect x="20" y="124" width="210" height="84" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.5"/>
-        <text x="125" y="146" text-anchor="middle" font-size="12" class="svg-title">ProducerSubQueue[N-1]</text>
-        <text x="125" y="164" text-anchor="middle" font-size="11" class="svg-sub">各生产者独立写入，零写端竞争</text>
-        <text x="125" y="180" text-anchor="middle" font-size="11" class="svg-sub">同生产者严格 FIFO</text>
-        <text x="125" y="197" text-anchor="middle" font-size="10" fill="var(--green)">零 CAS 入队 / 零 CAS 出队</text>
-
-        <!-- Blocks chain -->
-        <rect x="280" y="34" width="160" height="56" rx="6" fill="var(--red-soft)" stroke="var(--red)" stroke-dasharray="4 3"/>
-        <text x="360" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="var(--red)">已耗尽 Block（立即 delete）</text>
-        <text x="360" y="74" text-anchor="middle" font-size="10" class="svg-sub">单消费者观察 next 后释放</text>
-
-        <rect x="480" y="34" width="170" height="56" rx="6" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.5"/>
-        <text x="565" y="56" text-anchor="middle" font-size="11" class="svg-title">head_block (64 slots)</text>
-        <text x="565" y="73" text-anchor="middle" font-size="10" class="svg-sub">committed[slot] acquire 读取</text>
-
-        <rect x="690" y="34" width="170" height="56" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
-        <text x="775" y="56" text-anchor="middle" font-size="11" class="svg-title">tail_block (64 slots)</text>
-        <text x="775" y="73" text-anchor="middle" font-size="10" class="svg-sub">满 64 项分配新 Block 并发布</text>
-
-        <line x1="230" y1="62" x2="276" y2="62" stroke="var(--purple)" stroke-width="1.8" marker-end="url(#q-arr)"/>
-        <line x1="440" y1="62" x2="476" y2="62" stroke="var(--purple)" stroke-width="1.8" marker-end="url(#q-arr)"/>
-        <line x1="650" y1="62" x2="686" y2="62" stroke="var(--purple)" stroke-width="1.8" marker-end="url(#q-arr)"/>
-
-        <!-- Consumer box -->
-        <rect x="280" y="124" width="740" height="84" rx="8" fill="var(--surface)" stroke="var(--green)" stroke-width="1.5"/>
-        <text x="650" y="148" text-anchor="middle" font-size="12" class="svg-title">单消费者轮询与休眠唤醒（WaitDequeue）</text>
-        <text x="650" y="168" text-anchor="middle" font-size="11" class="svg-sub">1. 轮询所有 ProducerSubQueue[0..N-1]；快速自旋 64 次降低活跃延迟</text>
-        <text x="650" y="186" text-anchor="middle" font-size="11" class="svg-sub">2. 休眠前加锁置 consumer_sleeping_=true(seq_cst) 并复检队列；写端发布 committed(seq_cst) 后检查 sleeping 并 notify_one</text>
-      </svg>
+    <div class="grid-3">
+      <div class="card">
+        <h3>连续单 Key 窗 vs 屏障命令</h3>
+        <p>连续 <code>kSingleKey</code>/<code>kLocal</code>/<code>kError</code> 由 <code>ExecuteSingleKeyWindow</code> 合并为至多 <code>M</code> 个分片任务并挂起一次；遇到 <code>kMultiKey</code>（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）、<code>kAdmin</code> 或 <code>kPsync</code> 则按序作为屏障单独执行，确保同连接严格保序。</p>
+      </div>
+      <div class="card">
+        <h3>同分片同类命令自动合批</h3>
+        <p><code>ExecuteSingleKeyShardBatch</code> 扫描分片内连续同类 <code>CommandOp</code>，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>StorageEngine</code> 批接口（<code>MultiGet</code> / 合并 <code>WriteBatch</code>）执行；<code>MGET</code> 在 <code>ExecuteMultiKeyShard</code> 中同样走 <code>GetBatch(nil_on_wrongtype=true)</code>。</p>
+      </div>
+      <div class="card">
+        <h3>禁用 libco 全局 syscall hook</h3>
+        <p>构建时显式排除 <code>co_hook_sys_call.cpp</code>（由 <code>libco_nohook_stub.cpp</code> 提供清理桩），避免其 <code>::fcntl()</code> 拦截破坏 RocksDB 在 macOS 上的 <code>F_FULLFSYNC</code>；网络 I/O 全部显式非阻塞 + <code>co::FdWatcher</code>。</p>
+      </div>
     </div>
+
     <div class="links">
-      <a href="src/runtime/mpsc_block_queue.h">src/runtime/mpsc_block_queue.h</a>
-      <a href="src/runtime/shard_executor.cpp">src/runtime/shard_executor.cpp</a>
-      <a href="tests/test_mpsc_queue.cpp">tests/test_mpsc_queue.cpp</a>
+      <strong>源码与验证入口：</strong>
+      <a href="src/server/server.cpp">src/server/server.cpp</a>
+      <a href="src/server/libco_nohook_stub.cpp">src/server/libco_nohook_stub.cpp</a>
+      <a href="src/command/dispatcher.cpp">src/command/dispatcher.cpp</a>
+      <a href="tests/formal/genmc_ioworker_wakeup_test.c">tests/formal/genmc_ioworker_wakeup_test.c</a>
       <a href="DECISIONS.md#d002-dual-thread-pool-execution-with-per-key-moodycamel-style-mpsc-queues-and-libco-wakeup-pipes">DECISIONS.md#D002</a>
-    </div>
-  </section>
-
-  <!-- 4. Kvrocks Storage Mapping -->
-  <section id="storage">
-    <h2>4. Kvrocks 风格 RocksDB 存储映射与编码</h2>
-    <p class="lead">
-      <code>StorageEngine</code>（<code>src/storage/storage_engine.h</code>）通过 Pimpl 隐藏 RocksDB 与编码细节。所有写命令均在单个 <code>rocksdb::WriteBatch</code> 内原子提交；复合类型 <code>size == 0</code> 时自动删除 <code>metadata</code> CF 键。
-    </p>
-    <table>
-      <thead>
-        <tr>
-          <th>Redis 类型</th>
-          <th>metadata CF（Key = user_key）</th>
-          <th>default CF（Key = [len:4B][key][ver:8B][subkey]）</th>
-          <th>zset_score CF</th>
-          <th>关键性能与语义不变量</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td><span class="badge b-blue">String</span></td>
-          <td><code>[type=1][expire_ms:8B][value]</code></td>
-          <td>无（单次 CF 读写）</td>
-          <td>无</td>
-          <td><code>SET</code> 可 O(1) 覆盖任意复合键；<code>INCRBY</code> 保留原 TTL；<code>MGET</code> 遇非 String 返回 <code>nil</code></td>
-        </tr>
-        <tr>
-          <td><span class="badge b-green">Hash</span></td>
-          <td><code>[type=2][expire_ms:8B][ver:8B][size:8B]</code></td>
-          <td><code>subkey = field</code> -> <code>value</code></td>
-          <td>无</td>
-          <td>单命令重复 field 取后者且只计一次新增；<code>DEL</code> 仅删 metadata 实现 O(1) 删除</td>
-        </tr>
-        <tr>
-          <td><span class="badge b-amber">List</span></td>
-          <td><code>[type=3][expire_ms:8B][ver:8B][size:8B][head:8B][tail:8B]</code></td>
-          <td><code>subkey = be64(index)</code> -> <code>element</code></td>
-          <td>无</td>
-          <td><code>head/tail</code> 初值 <code>1&lt;&lt;63</code>；<code>LPUSH</code> 递减 <code>head</code>，<code>LRANGE</code> 直接 Seek 连续范围</td>
-        </tr>
-        <tr>
-          <td><span class="badge b-purple">Set</span></td>
-          <td><code>[type=4][expire_ms:8B][ver:8B][size:8B]</code></td>
-          <td><code>subkey = member</code> -> <code>""</code></td>
-          <td>无</td>
-          <td>单命令重复成员去重；<code>SMEMBERS</code> 按 <code>[len][key][ver]</code> 前缀安全扫描</td>
-        </tr>
-        <tr>
-          <td><span class="badge b-red">ZSet</span></td>
-          <td><code>[type=5][expire_ms:8B][ver:8B][size:8B]</code></td>
-          <td><code>subkey = member</code> -> <code>be64(raw_double)</code></td>
-          <td><code>[len][key][ver][ord_double:8B][member] -> ""</code></td>
-          <td>保序 IEEE-754 double 编码使字节序等价 <code>(score 升序, member 字典序)</code>；更新分数原子删旧写新</td>
-        </tr>
-      </tbody>
-    </table>
-    <div class="links">
-      <a href="src/storage/encoding.h">src/storage/encoding.h</a>
-      <a href="src/storage/wal_op.h">src/storage/wal_op.h</a>
-      <a href="src/storage/rocksdb_store.cpp">src/storage/rocksdb_store.cpp</a>
-      <a href="src/storage/replication_storage.cpp">src/storage/replication_storage.cpp</a>
-      <a href="DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata">DECISIONS.md#D001</a>
-      <a href="DECISIONS.md#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding">DECISIONS.md#D006</a>
       <a href="DECISIONS.md#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis">DECISIONS.md#D007</a>
     </div>
   </section>
 
-  <!-- 5. Async Master-Slave Replication -->
-  <section id="replication">
-    <h2>5. 主从异步复制：Checkpoint 全量 + WAL 逻辑 Op 增量</h2>
-    <p class="lead">
-      <strong>使用者与场景：</strong>通过 CLI <code>--replicaof</code> 或运行期 <code>REPLICAOF</code>/<code>SLAVEOF</code> 将从库挂接到主库（复用 RESP 端口，1 主多从）。主库写路径异步返回客户端，不等待从库 ACK；从库默认只读（客户端写返回 <code>-READONLY</code>），保证最终一致性。
-    </p>
+  <!-- 3. Deep Dive B: MpscBlockQueue & ShardExecutor -->
+  <section id="queue">
+    <div class="sec-head">
+      <h2>3. 详图 B：MpscBlockQueue 块链表回收与无锁唤醒机制</h2>
+      <span class="sec-tag">非平凡机制 · 无锁数据结构与 Cache-Line 隔离</span>
+    </div>
+    <div class="meta-strip">
+      <div class="meta-box">
+        <div class="meta-label">双方向复用场景</div>
+        <p>① 请求投递：<code>IoWorker[0..N-1]</code> + 从库重放（<code>replica_producer_id = N</code>）→ <code>Shard[0..M-1]</code>（共 <code>io_threads + 1</code> 槽）；② 完成回传：<code>Shard[0..M-1]</code> → <code>IoWorker[i]</code>（共 <code>M</code> 槽）。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">入口与内存布局</div>
+        <p><code>Enqueue(producer_id, item)</code> / <code>TryDequeue</code> / <code>WaitDequeue</code>；显式密集 <code>producer_id</code>，ARM64 按 <code>128B</code> / x86_64 按 <code>64B</code> 对齐隔离写端与读端。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">对比 D002 原型改进</div>
+        <p>去除 <code>static thread_local</code> 限制（允许单 I/O 线程向全部 <code>M</code> 分片投递）；利用单消费者所有权在运行期立即 <code>delete</code> 耗尽块，消除 2M 元素上限。</p>
+      </div>
+    </div>
+
     <div class="svg-wrap">
-      <svg viewBox="0 0 1060 360" width="1060" height="360" role="img" aria-label="主从异步复制全量与增量数据流图">
+      <svg viewBox="0 0 1120 318" width="1120" height="318" role="img" aria-label="MpscBlockQueue 内存布局、块回收与 Dekker 休眠唤醒图">
         <defs>
-          <marker id="r-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--accent)"/>
+          <marker id="q-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--runtime)"/>
           </marker>
-          <marker id="r-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--green)"/>
-          </marker>
-          <marker id="r-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--amber)"/>
+          <marker id="q-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--storage)"/>
           </marker>
         </defs>
 
-        <!-- Master Box -->
-        <rect x="16" y="16" width="444" height="328" rx="10" fill="none" stroke="var(--accent)" stroke-dasharray="5 4"/>
-        <text x="30" y="38" font-size="12" font-weight="700" fill="var(--accent)">Master 节点 (src/replication/replication_manager.cpp)</text>
+        <!-- Producers Column -->
+        <g id="q-producers">
+          <rect x="18" y="18" width="246" height="80" rx="8" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.5"/>
+          <text x="141" y="38" text-anchor="middle" font-size="12" class="svg-title">ProducerSubQueue[0 .. N-1]</text>
+          <text x="141" y="55" text-anchor="middle" font-size="10.5" class="svg-sub">IoWorker 0..N-1 各自独占写端</text>
+          <text x="141" y="71" text-anchor="middle" font-size="10" class="svg-sub">tail_block/slot 与 head_block/slot 分行对齐</text>
+          <text x="141" y="88" text-anchor="middle" font-size="10" fill="var(--storage)">零写端竞争 · 零 CAS 入队 / 出队</text>
 
-        <rect x="32" y="54" width="412" height="58" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.4"/>
-        <text x="238" y="76" text-anchor="middle" font-size="12" class="svg-title">StorageEngine 写入路径 (WriteBatch + PutLogData)</text>
-        <text x="238" y="96" text-anchor="middle" font-size="10.5" class="svg-sub">SET 紧凑 13B KVOS 引用免双份 WAL · Flush 后即时执行归档 WAL 裁剪 (D006)</text>
+          <rect x="18" y="114" width="246" height="66" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.5"/>
+          <text x="141" y="135" text-anchor="middle" font-size="12" class="svg-title">ProducerSubQueue[N]（专属）</text>
+          <text x="141" y="153" text-anchor="middle" font-size="10.5" class="svg-sub">ReplicationManager 从库重放专用槽</text>
+          <text x="141" y="169" text-anchor="middle" font-size="10" class="svg-sub">与客户端共享 Shard 队列保证同 Key 串行</text>
+        </g>
 
-        <rect x="32" y="138" width="196" height="84" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.4"/>
-        <text x="130" y="160" text-anchor="middle" font-size="11.5" class="svg-title">全量快照分支 (+FULLRESYNC)</text>
-        <text x="130" y="179" text-anchor="middle" font-size="10" class="svg-sub">CreateCheckpoint (硬链接)</text>
-        <text x="130" y="195" text-anchor="middle" font-size="10" class="svg-sub">OpenForReadOnly 读精确 seq</text>
-        <text x="130" y="211" text-anchor="middle" font-size="10" class="svg-sub">流式传 SST/MANIFEST + CRC32</text>
+        <!-- Block Chain -->
+        <g id="q-blocks">
+          <rect x="304" y="18" width="798" height="162" rx="10" fill="var(--surface)" stroke="var(--border-strong)" stroke-dasharray="5 4"/>
+          <text x="318" y="38" font-size="11.5" font-weight="700" fill="var(--runtime)">单生产者 Block 链表（每块 64 槽 · 同生产者严格 FIFO · 单消费者运行期即时回收）</text>
 
-        <rect x="248" y="138" width="196" height="84" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/>
-        <text x="346" y="160" text-anchor="middle" font-size="11.5" class="svg-title">增量 WAL 分支 (+CONTINUE)</text>
-        <text x="346" y="179" text-anchor="middle" font-size="10" class="svg-sub">GetUpdatesSince(exact_seq+1)</text>
-        <text x="346" y="195" text-anchor="middle" font-size="10" class="svg-sub">提取组提交全部 PutLogData</text>
-        <text x="346" y="211" text-anchor="middle" font-size="10" class="svg-sub">严格校验 seq 连续 · 断洞回退</text>
+          <!-- Reclaimed Block -->
+          <rect x="322" y="56" width="194" height="72" rx="7" fill="var(--danger-soft)" stroke="var(--danger)" stroke-dasharray="4 3" stroke-width="1.4"/>
+          <text x="419" y="77" text-anchor="middle" font-size="11" font-weight="700" fill="var(--danger)">已耗尽 Block (head_slot==64)</text>
+          <text x="419" y="94" text-anchor="middle" font-size="10" class="svg-sub">观察 next(acquire) 非空后</text>
+          <text x="419" y="111" text-anchor="middle" font-size="10" font-weight="600" fill="var(--danger)">单消费者立即 delete 回收</text>
 
-        <rect x="32" y="250" width="412" height="74" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
-        <text x="238" y="272" text-anchor="middle" font-size="11.5" class="svg-title">FeedSession 独立线程 (1 线程/从库，已从 IoWorker detach)</text>
-        <text x="238" y="291" text-anchor="middle" font-size="10" class="svg-sub">推送 kFileHeader / kWalOp(CRC32) / kHeartbeat(200ms) / kResync</text>
-        <text x="238" y="308" text-anchor="middle" font-size="10" fill="var(--green)">接收从库 kAck 更新 INFO replication offset / lag</text>
+          <!-- Head Block -->
+          <rect x="556" y="56" width="234" height="72" rx="7" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.6"/>
+          <text x="673" y="77" text-anchor="middle" font-size="11" class="svg-title">head_block (64 slots)</text>
+          <text x="673" y="94" text-anchor="middle" font-size="10" class="svg-sub">committed[slot].load(acquire) == 1</text>
+          <text x="673" y="111" text-anchor="middle" font-size="10" class="svg-sub">std::move 取出 → Destroy(slot) → ++head</text>
 
-        <!-- Replica Box -->
-        <rect x="600" y="16" width="444" height="328" rx="10" fill="none" stroke="var(--green)" stroke-dasharray="5 4"/>
-        <text x="614" y="38" font-size="12" font-weight="700" fill="var(--green)">Replica 节点 (默认只读 · 客户端写返回 -READONLY)</text>
+          <!-- Tail Block -->
+          <rect x="830" y="56" width="252" height="72" rx="7" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.6"/>
+          <text x="956" y="77" text-anchor="middle" font-size="11" class="svg-title">tail_block (64 slots)</text>
+          <text x="956" y="94" text-anchor="middle" font-size="10" class="svg-sub">满 64 项分配新 Block 并 next.store(seq_cst)</text>
+          <text x="956" y="111" text-anchor="middle" font-size="10" class="svg-sub">Construct(slot) → committed.store(1, seq_cst)</text>
 
-        <rect x="616" y="54" width="412" height="62" rx="8" fill="var(--surface)" stroke="var(--green)" stroke-width="1.5"/>
-        <text x="822" y="76" text-anchor="middle" font-size="12" class="svg-title">ReplicaClient 后台状态机 (指数退避自动重连)</text>
-        <text x="822" y="96" text-anchor="middle" font-size="10" class="svg-sub">握手发送持久化 PSYNC repl_id (seq+1) port · 校验路径与 CRC32</text>
+          <line x1="264" y1="58" x2="318" y2="86" stroke="var(--runtime)" stroke-width="1.8" marker-end="url(#q-p)"/>
+          <line x1="516" y1="92" x2="552" y2="92" stroke="var(--runtime)" stroke-width="1.8" marker-end="url(#q-p)"/>
+          <line x1="790" y1="92" x2="826" y2="92" stroke="var(--runtime)" stroke-width="1.8" marker-end="url(#q-p)"/>
 
-        <rect x="616" y="142" width="196" height="84" rx="8" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.4"/>
-        <text x="714" y="164" text-anchor="middle" font-size="11.5" class="svg-title">全量落盘与原子切库</text>
-        <text x="714" y="183" text-anchor="middle" font-size="10" class="svg-sub">staging 目录校验 exact_seq</text>
-        <text x="714" y="199" text-anchor="middle" font-size="10" class="svg-sub">StripedSharedMutex LockUnique 原子 rename</text>
-        <text x="714" y="215" text-anchor="middle" font-size="10" class="svg-sub">失败回滚 .old · 推进 ver 下限</text>
+          <text x="703" y="158" text-anchor="middle" font-size="10.5" class="svg-sub">Enqueuer 发布 committed[slot]=1(seq_cst) 后读 consumer_sleeping_(seq_cst)；仅在为 true 时加 wait_mu_ 调用 notify_one()</text>
+        </g>
 
-        <rect x="832" y="142" width="196" height="84" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.4"/>
-        <text x="930" y="164" text-anchor="middle" font-size="11.5" class="svg-title">增量按序重放</text>
-        <text x="930" y="183" text-anchor="middle" font-size="10" class="svg-sub">投递 ShardExecutor(producer=N)</text>
-        <text x="930" y="199" text-anchor="middle" font-size="10" class="svg-sub">按 op.write_ts_ms 确定性判过期</text>
-        <text x="930" y="215" text-anchor="middle" font-size="10" class="svg-sub">同 WriteBatch 持久化位点/ver</text>
+        <!-- Single Consumer WaitDequeue Handshake -->
+        <g id="q-consumer">
+          <rect x="18" y="204" width="1084" height="96" rx="10" fill="var(--surface)" stroke="var(--storage)" stroke-width="1.6"/>
+          <text x="34" y="226" font-size="12" font-weight="700" fill="var(--storage)">单消费者轮询与休眠唤醒协议（MpscBlockQueue::WaitDequeue，由 ShardExecutor 线程调用 · Dekker 握手）</text>
 
-        <rect x="616" y="250" width="412" height="74" rx="8" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.4"/>
-        <text x="822" y="272" text-anchor="middle" font-size="11.5" class="svg-title">从库 RocksDB (4 CFs) · 崩溃恢复零重复执行</text>
-        <text x="822" y="291" text-anchor="middle" font-size="10" class="svg-sub">replication CF 原子保存 master_repl_id / applied_seq / min_version</text>
-        <text x="822" y="308" text-anchor="middle" font-size="10" fill="var(--accent)">REPLICAOF NO ONE 升主：重置 repl_id 并解除只读</text>
+          <rect x="34" y="240" width="236" height="46" rx="7" fill="var(--storage-soft)" stroke="var(--storage)"/>
+          <text x="152" y="259" text-anchor="middle" font-size="11" class="svg-title">1. 轮询 TryDequeue</text>
+          <text x="152" y="275" text-anchor="middle" font-size="9.5" class="svg-sub">按 rr_cursor_ 公平轮转全部子队列</text>
 
-        <!-- Internal Master arrows -->
-        <line x1="130" y1="112" x2="130" y2="134" stroke="var(--amber)" stroke-width="1.8" marker-end="url(#r-amber)"/>
-        <line x1="346" y1="112" x2="346" y2="134" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#r-arr)"/>
-        <line x1="130" y1="222" x2="130" y2="246" stroke="var(--amber)" stroke-width="1.8" marker-end="url(#r-amber)"/>
-        <line x1="346" y1="222" x2="346" y2="246" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#r-arr)"/>
+          <rect x="306" y="240" width="230" height="46" rx="7" fill="var(--primary-soft)" stroke="var(--primary)"/>
+          <text x="421" y="259" text-anchor="middle" font-size="11" class="svg-title">2. 短自旋 64 次</text>
+          <text x="421" y="275" text-anchor="middle" font-size="9.5" class="svg-sub">ARM64 yield / x86 pause 降活跃延迟</text>
 
-        <!-- Cross-node network arrows in two completely separated lanes (x=496 vs x=564) -->
-        <path d="M 616 74 L 496 74 L 496 272 L 448 272" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#r-green)"/>
-        <rect x="466" y="122" width="60" height="38" rx="5" fill="var(--surface)" stroke="var(--green)" stroke-width="1"/>
-        <text x="496" y="138" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--green)">PSYNC /</text>
-        <text x="496" y="152" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--green)">kAck</text>
+          <rect x="572" y="240" width="268" height="46" rx="7" fill="var(--async-soft)" stroke="var(--async)"/>
+          <text x="706" y="259" text-anchor="middle" font-size="11" class="svg-title">3. 锁 wait_mu_ + seq_cst 复检</text>
+          <text x="706" y="275" text-anchor="middle" font-size="9.5" class="svg-sub">sleeping=true(seq_cst) + fence → 重扫队列</text>
 
-        <path d="M 444 298 L 564 298 L 564 102 L 612 102" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#r-arr)"/>
-        <rect x="532" y="184" width="64" height="50" rx="5" fill="var(--surface)" stroke="var(--accent)" stroke-width="1"/>
-        <text x="564" y="200" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--accent)">SST 文件</text>
-        <text x="564" y="214" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--accent)">+ WalOp</text>
-        <text x="564" y="227" text-anchor="middle" font-size="9" class="svg-sub">异步流</text>
+          <rect x="876" y="240" width="210" height="46" rx="7" fill="var(--surface-alt)" stroke="var(--border-strong)"/>
+          <text x="981" y="259" text-anchor="middle" font-size="11" class="svg-title">4. wait_cv_.wait(lk)</text>
+          <text x="981" y="275" text-anchor="middle" font-size="9.5" class="svg-sub">空且未 stop 才休眠；Stop 时排空退出</text>
 
-        <!-- Internal Replica arrows -->
-        <line x1="714" y1="116" x2="714" y2="138" stroke="var(--amber)" stroke-width="1.8" marker-end="url(#r-amber)"/>
-        <line x1="930" y1="116" x2="930" y2="138" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#r-arr)"/>
-        <line x1="714" y1="226" x2="714" y2="246" stroke="var(--amber)" stroke-width="1.8" marker-end="url(#r-amber)"/>
-        <line x1="930" y1="226" x2="930" y2="246" stroke="var(--green)" stroke-width="1.8" marker-end="url(#r-green)"/>
+          <line x1="270" y1="263" x2="302" y2="263" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#q-g)"/>
+          <line x1="536" y1="263" x2="568" y2="263" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#q-g)"/>
+          <line x1="840" y1="263" x2="872" y2="263" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#q-g)"/>
+        </g>
       </svg>
     </div>
+
     <div class="links">
+      <strong>源码与验证入口：</strong>
+      <a href="src/runtime/mpsc_block_queue.h">src/runtime/mpsc_block_queue.h</a>
+      <a href="src/runtime/shard_executor.h">src/runtime/shard_executor.h</a>
+      <a href="src/runtime/shard_executor.cpp">src/runtime/shard_executor.cpp</a>
+      <a href="tests/test_mpsc_queue.cpp">tests/test_mpsc_queue.cpp</a>
+      <a href="tests/test_shard_executor.cpp">tests/test_shard_executor.cpp</a>
+    </div>
+  </section>
+
+  <!-- 4. Deep Dive C: StorageEngine, 4 CFs, Striped Lock, Cache & WAL -->
+  <section id="storage">
+    <div class="sec-head">
+      <h2>4. 详图 C：StorageEngine 4-CF 存储布局、64 条纹锁与缓存/WAL 路径</h2>
+      <span class="sec-tag">非平凡机制 · 锁分层、批读写、缓存索引与 WAL 裁剪</span>
+    </div>
+    <div class="meta-strip">
+      <div class="meta-box">
+        <div class="meta-label">使用者与封装边界</div>
+        <p>由 <code>ShardExecutor</code> 线程（客户端读写与从库重放）及 <code>ReplicationManager</code>（Checkpoint/WAL/切库）调用；公共头文件 <code>storage_engine.h</code> 严禁暴露 <code>&lt;rocksdb/...&gt;</code>。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">缓存与扫描索引</div>
+        <p>4 个 CF 共享懒加载 <code>LRUCache</code>（<code>--block-cache-mb</code> 默认 <code>256</code> MiB）、16 KiB block、10-bit Bloom filter、L0 index/filter 驻留；复合扫描必设 <code>iterate_upper_bound</code>。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">原子性与 WAL 约束</div>
+        <p>单命令全部 CF 变更与 <code>PutLogData</code> 在单次 <code>WriteBatch</code> 内原子提交；<code>db_opts.atomic_flush = true</code> 保障跨 CF 持久化一致。</p>
+      </div>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1120 422" width="1120" height="422" role="img" aria-label="StorageEngine 读写数据流、64 条纹锁与 WAL 裁剪图">
+        <defs>
+          <marker id="st-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)"/>
+          </marker>
+          <marker id="st-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--storage)"/>
+          </marker>
+          <marker id="st-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--async)"/>
+          </marker>
+        </defs>
+
+        <!-- Lane 1: Read Path -->
+        <g id="st-read-lane">
+          <rect x="16" y="14" width="1088" height="106" rx="10" fill="var(--surface)" stroke="var(--primary)" stroke-dasharray="5 4"/>
+          <text x="28" y="34" font-size="11.5" font-weight="700" fill="var(--primary)">读路径：零跨核锁争用 + MultiGet / 前缀上界扫描 + 共享 LRU Cache 命中</text>
+
+          <rect x="30" y="48" width="194" height="58" rx="7" fill="var(--primary-soft)" stroke="var(--primary)"/>
+          <text x="127" y="69" text-anchor="middle" font-size="11" class="svg-title">1. StripedSharedMutex</text>
+          <text x="127" y="85" text-anchor="middle" font-size="9.5" class="svg-sub">LockShared() 取本线程条纹</text>
+          <text x="127" y="99" text-anchor="middle" font-size="9.5" fill="var(--storage)">64 条纹 Cache-Line 对齐</text>
+
+          <rect x="262" y="48" width="246" height="58" rx="7" fill="var(--surface-alt)" stroke="var(--primary)"/>
+          <text x="385" y="69" text-anchor="middle" font-size="11" class="svg-title">2. 批量查 Meta / Subkey</text>
+          <text x="385" y="85" text-anchor="middle" font-size="9.5" class="svg-sub">点查: MultiGet + PinnableSlice</text>
+          <text x="385" y="99" text-anchor="middle" font-size="9.5" class="svg-sub">扫描: ComputePrefixUpperBound</text>
+
+          <rect x="546" y="48" width="268" height="58" rx="7" fill="var(--storage-soft)" stroke="var(--storage)"/>
+          <text x="680" y="69" text-anchor="middle" font-size="11" class="svg-title">3. 共享 LRU Cache / Bloom / SST</text>
+          <text x="680" y="85" text-anchor="middle" font-size="9.5" class="svg-sub">256 MiB 共享缓存 · 16 KiB 块 · 10-bit Bloom</text>
+          <text x="680" y="99" text-anchor="middle" font-size="9.5" class="svg-sub">命中直接返回；未命中读 SST 回填 Cache</text>
+
+          <rect x="852" y="48" width="236" height="58" rx="7" fill="var(--surface-alt)" stroke="var(--storage)"/>
+          <text x="970" y="69" text-anchor="middle" font-size="11" class="svg-title">4. 被动过期判定与输出</text>
+          <text x="970" y="85" text-anchor="middle" font-size="9.5" class="svg-sub">IsExpiredLazy(meta) 惰性取时钟</text>
+          <text x="970" y="99" text-anchor="middle" font-size="9.5" class="svg-sub">已过期视为 NotFound（不触发写）</text>
+
+          <line x1="224" y1="77" x2="258" y2="77" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#st-b)"/>
+          <line x1="508" y1="77" x2="542" y2="77" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#st-b)"/>
+          <line x1="814" y1="77" x2="848" y2="77" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#st-g)"/>
+        </g>
+
+        <!-- Lane 2: Write + WAL + Trimmer Path -->
+        <g id="st-write-lane">
+          <rect x="16" y="136" width="1088" height="164" rx="10" fill="var(--surface)" stroke="var(--storage)" stroke-dasharray="5 4"/>
+          <text x="28" y="156" font-size="11.5" font-weight="700" fill="var(--storage)">写路径：同分片去重批写 + 紧凑 PutLogData + 计数唤醒 + 后台归档 WAL 即时裁剪</text>
+
+          <rect x="30" y="170" width="218" height="68" rx="7" fill="var(--storage-soft)" stroke="var(--storage)"/>
+          <text x="139" y="190" text-anchor="middle" font-size="11" class="svg-title">1. LockShared + 切分批段</text>
+          <text x="139" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">FindDistinctKeyRunEnd 保重键序</text>
+          <text x="139" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">HSET 无新增字段跳过改 metadata</text>
+
+          <rect x="284" y="170" width="268" height="68" rx="7" fill="var(--storage-soft)" stroke="var(--storage)"/>
+          <text x="418" y="190" text-anchor="middle" font-size="11" class="svg-title">2. 原子 WriteBatch + WAL 标记</text>
+          <text x="418" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">主库: SET 附 13B KVOS / 其余附 KVOP v1</text>
+          <text x="418" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">从库重放: 不写 LogData，同批写位点/ver</text>
+
+          <rect x="588" y="170" width="224" height="68" rx="7" fill="var(--surface-alt)" stroke="var(--storage)"/>
+          <text x="700" y="190" text-anchor="middle" font-size="11" class="svg-title">3. db-&gt;Write (MemTable+WAL)</text>
+          <text x="700" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">活跃 WAL 上限 min(128M, limit)（0→128M）</text>
+          <text x="700" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">主请求在提交后立即返回</text>
+
+          <rect x="848" y="170" width="240" height="68" rx="7" fill="var(--async-soft)" stroke="var(--async)"/>
+          <text x="968" y="190" text-anchor="middle" font-size="11" class="svg-title">4. NotifyWriteCommitted</text>
+          <text x="968" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">seq_cst 屏障查 write_waiters</text>
+          <text x="968" y="222" text-anchor="middle" font-size="9.5" fill="var(--storage)">为 0 零锁速返；&gt;0 唤醒 FeedSession</text>
+
+          <line x1="248" y1="204" x2="280" y2="204" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#st-g)"/>
+          <line x1="552" y1="204" x2="584" y2="204" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#st-g)"/>
+          <line x1="812" y1="204" x2="844" y2="204" stroke="var(--async)" stroke-width="1.8" stroke-dasharray="6 3 2 3" marker-end="url(#st-a)"/>
+
+          <!-- Background Flush -> ArchivedWalTrimmer -->
+          <rect x="480" y="254" width="608" height="34" rx="6" fill="var(--async-soft)" stroke="var(--async)" stroke-dasharray="4 3"/>
+          <text x="784" y="275" text-anchor="middle" font-size="10.5" class="svg-title">后台 Flush 旁路：OnFlushCompleted → ArchivedWalTrimmer::Trim() 即时按 TTL / MB 裁剪 db_path/archive/*.log</text>
+          <line x1="700" y1="238" x2="700" y2="250" stroke="var(--async)" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#st-a)"/>
+        </g>
+
+        <!-- Lane 3: Rare Exclusive Lock Operations -->
+        <g id="st-exclusive-lane">
+          <rect x="16" y="316" width="1088" height="90" rx="10" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.4"/>
+          <text x="32" y="339" font-size="11.5" font-weight="700" fill="var(--danger)">罕见全局独占路径：StripedSharedMutex::LockUnique()（固定升序获取 0..63 全部条纹，消除死锁）</text>
+          <text x="32" y="361" font-size="10.5" class="svg-sub">① SwapFromCheckpoint：从库全量同步关闭旧 DB、原子 rename 替换目录、校验 seq、写 self_repl_id/replica_state/min_version，失败回滚 .old</text>
+          <text x="32" y="383" font-size="10.5" class="svg-sub">② ResetReplId：REPLICAOF NO ONE 升主时生成新 repl_id、清除 replica_state 并持久化当前 min_version 下限</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- 4 Column Families & Binary Encoding Table -->
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>类型 / 职责</th>
+            <th><code>metadata</code> CF（Key = <code>user_key</code>）</th>
+            <th><code>default</code> CF（Key = <code>[len:4B BE][key][ver:8B BE][subkey]</code>）</th>
+            <th><code>zset_score</code> / <code>replication</code> CF</th>
+            <th>核心契约与语义不变量</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="badge b-blue">String</span></td>
+            <td><code>[type=1][expire_ms:8B][payload]</code></td>
+            <td class="muted">无（单 CF 读写）</td>
+            <td class="muted">无</td>
+            <td><code>SET</code> O(1) 覆盖任意复合键；<code>INCRBY</code> 保留原 TTL 并按规范 int64 校验；<code>MGET</code> 遇非 String 返 <code>nil</code>。</td>
+          </tr>
+          <tr>
+            <td><span class="badge b-green">Hash</span></td>
+            <td><code>[type=2][expire_ms:8B][ver:8B][size:8B]</code></td>
+            <td><code>subkey = field</code> → <code>value</code></td>
+            <td class="muted">无</td>
+            <td>单命令重复 field 后者覆盖；已有 Hash 仅覆盖旧 field 时（<code>added==0</code>）跳过重刷 <code>metadata</code> CF。</td>
+          </tr>
+          <tr>
+            <td><span class="badge b-amber">List</span></td>
+            <td><code>[type=3][expire_ms:8B][ver:8B][size:8B][head:8B][tail:8B]</code></td>
+            <td><code>subkey = be64(index)</code> → <code>element</code></td>
+            <td class="muted">无</td>
+            <td><code>head/tail</code> 初值 <code>1&lt;&lt;63</code>；<code>LPUSH</code> 递减 <code>head</code>，<code>LRANGE</code> 按连续整数区间直接 Seek。</td>
+          </tr>
+          <tr>
+            <td><span class="badge b-purple">Set</span></td>
+            <td><code>[type=4][expire_ms:8B][ver:8B][size:8B]</code></td>
+            <td><code>subkey = member</code> → <code>""</code></td>
+            <td class="muted">无</td>
+            <td>成员去重计数；<code>SMEMBERS</code> 以 <code>[len][key][ver]</code> 前缀 + <code>iterate_upper_bound</code> 安全扫完。</td>
+          </tr>
+          <tr>
+            <td><span class="badge b-red">ZSet</span></td>
+            <td><code>[type=5][expire_ms:8B][ver:8B][size:8B]</code></td>
+            <td><code>subkey = member</code> → <code>be64(raw_double)</code></td>
+            <td><strong><code>zset_score</code> CF：</strong><code>[len][key][ver][ord_double:8B][member] → ""</code></td>
+            <td>保序 IEEE-754 编码（<code>-0.0</code> 归一 <code>+0.0</code>，拒 <code>NaN</code>）使字节序等价 <code>(score↑, member↑)</code>；改分原子删旧写新。</td>
+          </tr>
+          <tr>
+            <td><span class="badge b-amber">复制元数据</span></td>
+            <td class="muted">无</td>
+            <td class="muted">无</td>
+            <td><strong><code>replication</code> CF：</strong><code>self_repl_id</code>、<code>replica_state</code>、<code>min_version</code></td>
+            <td><code>replica_state</code> 与 <code>min_version</code> 随从库数据变更同批原子写入（<code>kNoOp</code>/无变更重放仅写 <code>replica_state</code>）；<code>self_repl_id</code> 仅在建库、全量切库与升主时写入。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="links">
+      <strong>源码与决策入口：</strong>
+      <a href="src/storage/storage_engine.h">src/storage/storage_engine.h</a>
+      <a href="src/storage/rocksdb_store.h">src/storage/rocksdb_store.h</a>
+      <a href="src/storage/rocksdb_store.cpp">src/storage/rocksdb_store.cpp</a>
+      <a href="src/storage/encoding.h">src/storage/encoding.h</a>
+      <a href="src/storage/wal_op.h">src/storage/wal_op.h</a>
+      <a href="DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata">DECISIONS.md#D001</a>
+      <a href="DECISIONS.md#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding">DECISIONS.md#D006</a>
+    </div>
+  </section>
+
+  <!-- 5. Deep Dive D: Async Master-Slave Replication -->
+  <section id="replication">
+    <div class="sec-head">
+      <h2>5. 详图 D：主从异步复制双路径数据流与状态迁移</h2>
+      <span class="sec-tag">非平凡机制 · Checkpoint 全量 + WAL 逻辑 Op 增量 + 形式化证明</span>
+    </div>
+    <div class="meta-strip">
+      <div class="meta-box">
+        <div class="meta-label">使用者与触发入口</div>
+        <p>启动参数 <code>--replicaof</code> / <code>--slaveof</code> 或运行期 RESP 命令 <code>REPLICAOF</code> / <code>SLAVEOF</code> / <code>INFO replication</code> / <code>ROLE</code>；内部复用主端口发 <code>PSYNC &lt;repl_id&gt; &lt;next_seq&gt; &lt;port&gt;</code>。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">输入 → 输出</div>
+        <p>主库 <code>Checkpoint</code> SST/MANIFEST 文件与 <code>WalStream</code> 逻辑操作流 → 从库原子落盘数据与持久化 <code>replica_state</code>，并回传 <code>kAck(seq)</code> 驱动主库 <code>offset/lag</code>。</p>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">一致性与安全契约</div>
+        <p>所有文件名过 <code>IsSafeCheckpointFilename</code> 防路径穿越；每快照文件与每条 <code>kWalOp</code> 帧经 CRC32 校验（控制帧不含 CRC32）；<code>seq_end &gt;= seq_start</code> 与严格序列连续检查；由 Lean 4 协议证明覆盖（<code>spec/lean/ReplSpec.lean</code>）。</p>
+      </div>
+    </div>
+
+    <div class="control-bar" role="tablist" aria-label="复制视图切换">
+      <button type="button" id="tab-repl-flow" class="repl-tab" role="tab" aria-selected="true" aria-controls="panel-repl-flow">双节点数据流图（全量 + 增量）</button>
+      <button type="button" id="tab-repl-fsm" class="repl-tab" role="tab" aria-selected="false" aria-controls="panel-repl-fsm">角色与链路状态迁移图</button>
+    </div>
+
+    <!-- Tab 1: Dataflow SVG -->
+    <div id="panel-repl-flow" class="tab-panel" role="tabpanel" aria-labelledby="tab-repl-flow">
+      <div class="svg-wrap">
+        <svg viewBox="0 0 1120 404" width="1120" height="404" role="img" aria-label="主从异步复制双路径数据流图">
+          <defs>
+            <marker id="rf-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)"/>
+            </marker>
+            <marker id="rf-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--storage)"/>
+            </marker>
+            <marker id="rf-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--async)"/>
+            </marker>
+          </defs>
+
+          <!-- Master Panel -->
+          <g id="repl-master-panel">
+            <rect x="16" y="14" width="462" height="376" rx="10" fill="none" stroke="var(--primary)" stroke-dasharray="5 4"/>
+            <text x="28" y="34" font-size="12" font-weight="700" fill="var(--primary)">Master 节点（客户端写立即返回，不等待从库）</text>
+
+            <rect x="32" y="48" width="430" height="58" rx="8" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.4"/>
+            <text x="247" y="70" text-anchor="middle" font-size="12" class="svg-title">StorageEngine 写入 (WriteBatch + PutLogData)</text>
+            <text x="247" y="89" text-anchor="middle" font-size="10.5" class="svg-sub">SET 附 13B KVOS 引用 · 其余附 KVOP v1（含 write_ts_ms + 绝对 expire_at_ms）</text>
+
+            <rect x="32" y="136" width="206" height="106" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
+            <text x="135" y="157" text-anchor="middle" font-size="11.5" class="svg-title">全量快照 (+FULLRESYNC)</text>
+            <text x="135" y="176" text-anchor="middle" font-size="10" class="svg-sub">CreateCheckpoint (硬链接)</text>
+            <text x="135" y="192" text-anchor="middle" font-size="10" class="svg-sub">OpenForReadOnly 读精确 exact_seq</text>
+            <text x="135" y="208" text-anchor="middle" font-size="10" class="svg-sub">计算 max_version (含时钟下限)</text>
+            <text x="135" y="224" text-anchor="middle" font-size="10" class="svg-sub">逐文件计算并流式传 CRC32</text>
+
+            <rect x="256" y="136" width="206" height="106" rx="8" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.4"/>
+            <text x="359" y="157" text-anchor="middle" font-size="11.5" class="svg-title">增量 WAL (+CONTINUE)</text>
+            <text x="359" y="176" text-anchor="middle" font-size="10" class="svg-sub">GetUpdatesSince(exact_seq + 1)</text>
+            <text x="359" y="192" text-anchor="middle" font-size="10" class="svg-sub">WalOpExtractorHandler 解组提交</text>
+            <text x="359" y="208" text-anchor="middle" font-size="10" class="svg-sub">从 metadata PutCF 重建 KVOS SET</text>
+            <text x="359" y="224" text-anchor="middle" font-size="10" fill="var(--danger)">seq 不连续立即发 kResyncRequired</text>
+
+            <rect x="32" y="274" width="430" height="98" rx="8" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.6"/>
+            <text x="247" y="295" text-anchor="middle" font-size="12" class="svg-title">FeedSession 独立线程（1 线程/从库，最多 64）</text>
+            <text x="247" y="314" text-anchor="middle" font-size="10.5" class="svg-sub">发送 kFileHeader / kFullSyncEnd / kWalOp(CRC32) / kHeartbeat(200ms)</text>
+            <text x="247" y="332" text-anchor="middle" font-size="10.5" class="svg-sub">无新写时 WaitForWriteAfter(50ms) 等 write_cv</text>
+            <text x="247" y="352" text-anchor="middle" font-size="10.5" fill="var(--storage)">非阻塞排空从库 kAck，更新 INFO replication 的 offset / lag</text>
+
+            <line x1="135" y1="106" x2="135" y2="132" stroke="var(--async)" stroke-width="1.8" marker-end="url(#rf-a)"/>
+            <line x1="359" y1="106" x2="359" y2="132" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#rf-b)"/>
+            <line x1="135" y1="242" x2="135" y2="270" stroke="var(--async)" stroke-width="1.8" marker-end="url(#rf-a)"/>
+            <line x1="359" y1="242" x2="359" y2="270" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#rf-b)"/>
+          </g>
+
+          <!-- Cross-Node Wire Lanes (Separated horizontally: x=520 vs x=600) -->
+          <g id="repl-wire-lanes">
+            <!-- Replica -> Master (PSYNC / kAck) -->
+            <path d="M 658 84 L 520 84 L 520 306 L 466 306" fill="none" stroke="var(--storage)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#rf-g)"/>
+            <rect x="484" y="138" width="72" height="44" rx="6" class="svg-label-bg"/>
+            <text x="520" y="156" text-anchor="middle" font-size="10" font-weight="700" fill="var(--storage)">PSYNC /</text>
+            <text x="520" y="171" text-anchor="middle" font-size="10" font-weight="700" fill="var(--storage)">kAck(seq)</text>
+
+            <!-- Master -> Replica (SST + WalOp + Heartbeat) -->
+            <path d="M 462 342 L 600 342 L 600 112 L 654 112" fill="none" stroke="var(--primary)" stroke-width="2.1" marker-end="url(#rf-b)"/>
+            <rect x="562" y="206" width="76" height="54" rx="6" class="svg-label-bg"/>
+            <text x="600" y="224" text-anchor="middle" font-size="10" font-weight="700" fill="var(--primary)">SST 文件</text>
+            <text x="600" y="238" text-anchor="middle" font-size="10" font-weight="700" fill="var(--primary)">+ WalOp</text>
+            <text x="600" y="252" text-anchor="middle" font-size="9" class="svg-sub">异步二进制流</text>
+          </g>
+
+          <!-- Replica Panel -->
+          <g id="repl-replica-panel">
+            <rect x="642" y="14" width="462" height="376" rx="10" fill="none" stroke="var(--storage)" stroke-dasharray="5 4"/>
+            <text x="654" y="34" font-size="12" font-weight="700" fill="var(--storage)">Replica 节点（默认只读 -READONLY · 最终一致）</text>
+
+            <rect x="658" y="48" width="430" height="72" rx="8" fill="var(--surface)" stroke="var(--storage)" stroke-width="1.6"/>
+            <text x="873" y="70" text-anchor="middle" font-size="12" class="svg-title">从库同步线程 (replica_thread · RunReplicaLoop)</text>
+            <text x="873" y="89" text-anchor="middle" font-size="10.5" class="svg-sub">读取持久化 replica_state 发 PSYNC &lt;id&gt; &lt;seq+1&gt; &lt;port&gt;</text>
+            <text x="873" y="106" text-anchor="middle" font-size="10" class="svg-sub">校验单段文件名、CRC32、seq_end ≥ seq_start 与无断洞</text>
+
+            <rect x="658" y="150" width="206" height="106" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
+            <text x="761" y="171" text-anchor="middle" font-size="11.5" class="svg-title">全量落盘与原子切库</text>
+            <text x="761" y="190" text-anchor="middle" font-size="10" class="svg-sub">写入 db_path.staging_&lt;n&gt; 验 CRC32</text>
+            <text x="761" y="206" text-anchor="middle" font-size="10" class="svg-sub">预校验 staged_seq == exact_seq</text>
+            <text x="761" y="222" text-anchor="middle" font-size="10" class="svg-sub">LockUnique(64锁) 原子 rename</text>
+            <text x="761" y="238" text-anchor="middle" font-size="10" class="svg-sub">失败回滚 .old · 推进 min_version</text>
+
+            <rect x="882" y="150" width="206" height="106" rx="8" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.4"/>
+            <text x="985" y="170" text-anchor="middle" font-size="11.5" class="svg-title">增量按分片串行重放</text>
+            <text x="985" y="188" text-anchor="middle" font-size="9.8" class="svg-sub">Key op 入 Shard 槽 N (kNoOp 直写)</text>
+            <text x="985" y="204" text-anchor="middle" font-size="9.8" class="svg-sub">按 op.write_ts_ms 确定性判 TTL</text>
+            <text x="985" y="220" text-anchor="middle" font-size="9.8" class="svg-sub">跳过已应用 seq (≤ cur_offset)</text>
+            <text x="985" y="236" text-anchor="middle" font-size="9.8" class="svg-sub">同 WriteBatch 落数据+位点+ver</text>
+
+            <rect x="658" y="284" width="430" height="88" rx="8" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.5"/>
+            <text x="873" y="306" text-anchor="middle" font-size="12" class="svg-title">从库 RocksDB (4 CFs) · 崩溃恢复精确一次</text>
+            <text x="873" y="325" text-anchor="middle" font-size="10.5" class="svg-sub">replication CF 原子持久化 master_repl_id / applied_master_seq / min_version</text>
+            <text x="873" y="344" text-anchor="middle" font-size="10.5" fill="var(--primary)">REPLICAOF NO ONE 升主：停重放 → ResetReplId → 解除 -READONLY</text>
+
+            <line x1="761" y1="120" x2="761" y2="146" stroke="var(--async)" stroke-width="1.8" marker-end="url(#rf-a)"/>
+            <line x1="985" y1="120" x2="985" y2="146" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#rf-b)"/>
+            <line x1="761" y1="256" x2="761" y2="280" stroke="var(--async)" stroke-width="1.8" marker-end="url(#rf-a)"/>
+            <line x1="985" y1="256" x2="985" y2="280" stroke="var(--storage)" stroke-width="1.8" marker-end="url(#rf-g)"/>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <!-- Tab 2: Replication State Machine SVG -->
+    <div id="panel-repl-fsm" class="tab-panel" role="tabpanel" aria-labelledby="tab-repl-fsm" hidden>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 1120 342" width="1120" height="342" role="img" aria-label="主从角色与复制链路状态迁移图">
+          <defs>
+            <marker id="fm-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)"/>
+            </marker>
+            <marker id="fm-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--storage)"/>
+            </marker>
+            <marker id="fm-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--async)"/>
+            </marker>
+            <marker id="fm-r" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--danger)"/>
+            </marker>
+          </defs>
+
+          <!-- Master State -->
+          <rect x="24" y="106" width="218" height="122" rx="12" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="2"/>
+          <text x="133" y="134" text-anchor="middle" font-size="13" class="svg-title">Master（可读写）</text>
+          <text x="133" y="156" text-anchor="middle" font-size="10.5" class="svg-sub">is_replica = false</text>
+          <text x="133" y="175" text-anchor="middle" font-size="10.5" class="svg-sub">可接纳 0..64 个 FeedSession</text>
+          <text x="133" y="194" text-anchor="middle" font-size="9.8" fill="var(--storage)">VersionGenerator 递增(启读 min_ver)</text>
+          <text x="133" y="212" text-anchor="middle" font-size="10" class="svg-sub">默认启动角色（无 --replicaof）</text>
+
+          <!-- Replica Envelope -->
+          <rect x="336" y="24" width="762" height="296" rx="12" fill="none" stroke="var(--async)" stroke-dasharray="6 4" stroke-width="1.4"/>
+          <text x="354" y="46" font-size="12" font-weight="700" fill="var(--async)">Replica 角色（is_replica = true · 客户端写一律返回 -READONLY · 禁止级联复制）</text>
+
+          <!-- State: kConnect -->
+          <rect x="360" y="114" width="210" height="106" rx="10" fill="var(--surface)" stroke="var(--async)" stroke-width="1.8"/>
+          <text x="465" y="138" text-anchor="middle" font-size="12.5" class="svg-title">kConnect（建链/退避）</text>
+          <text x="465" y="158" text-anchor="middle" font-size="10" class="svg-sub">ConnectTcpWithCancel(3s)</text>
+          <text x="465" y="175" text-anchor="middle" font-size="10" class="svg-sub">按持久化 replica_state 发 PSYNC</text>
+          <text x="465" y="192" text-anchor="middle" font-size="10" class="svg-sub">失败指数退避 100ms → 2000ms</text>
+          <text x="465" y="209" text-anchor="middle" font-size="9.5" fill="var(--danger)">force_full_sync 时发 ? 0</text>
+
+          <!-- State: kSync -->
+          <rect x="652" y="72" width="206" height="84" rx="10" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.8"/>
+          <text x="755" y="96" text-anchor="middle" font-size="12.5" class="svg-title">kSync（全量同步中）</text>
+          <text x="755" y="116" text-anchor="middle" font-size="10" class="svg-sub">收 SST/MANIFEST 验 CRC32</text>
+          <text x="755" y="133" text-anchor="middle" font-size="10" class="svg-sub">SwapFromCheckpoint + kAck</text>
+
+          <!-- State: kConnected -->
+          <rect x="886" y="164" width="194" height="106" rx="10" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.8"/>
+          <text x="983" y="188" text-anchor="middle" font-size="12.5" class="svg-title">kConnected（在线追平）</text>
+          <text x="983" y="208" text-anchor="middle" font-size="9.8" class="svg-sub">Key op 交槽 N / kNoOp 直写</text>
+          <text x="983" y="225" text-anchor="middle" font-size="10" class="svg-sub">收 kHeartbeat 回 kAck(offset)</text>
+          <text x="983" y="242" text-anchor="middle" font-size="10" fill="var(--storage)">sync_in_progress = false</text>
+
+          <!-- Transitions: Master <-> Replica (Promote applies from ANY Replica substate) -->
+          <path d="M 242 146 L 356 146" fill="none" stroke="var(--async)" stroke-width="2" marker-end="url(#fm-a)"/>
+          <rect x="244" y="116" width="90" height="24" rx="4" class="svg-label-bg"/>
+          <text x="289" y="131" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--async)">REPLICAOF h p</text>
+
+          <path d="M 336 192 L 246 192" fill="none" stroke="var(--primary)" stroke-width="2" marker-end="url(#fm-b)"/>
+          <rect x="240" y="198" width="96" height="32" rx="4" class="svg-label-bg"/>
+          <text x="288" y="211" text-anchor="middle" font-size="9" font-weight="600" fill="var(--primary)">REPLICAOF NO ONE</text>
+          <text x="288" y="224" text-anchor="middle" font-size="8.5" class="svg-sub">任意从态升主</text>
+
+          <!-- kConnect -> kSync -->
+          <path d="M 570 128 L 648 110" fill="none" stroke="var(--async)" stroke-width="1.9" marker-end="url(#fm-a)"/>
+          <rect x="556" y="76" width="88" height="18" rx="4" class="svg-label-bg"/>
+          <text x="600" y="88" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--async)">+FULLRESYNC</text>
+
+          <!-- kSync -> kConnect (ReceiveFullSync failure backoff) -->
+          <path d="M 652 144 L 574 162" fill="none" stroke="var(--danger)" stroke-width="1.7" stroke-dasharray="4 3" marker-end="url(#fm-r)"/>
+          <rect x="572" y="142" width="76" height="17" rx="4" class="svg-label-bg"/>
+          <text x="610" y="154" text-anchor="middle" font-size="8.8" font-weight="600" fill="var(--danger)">全量失败重试</text>
+
+          <!-- kSync -> kConnected -->
+          <path d="M 858 114 L 983 114 L 983 160" fill="none" stroke="var(--storage)" stroke-width="1.9" marker-end="url(#fm-g)"/>
+          <rect x="884" y="102" width="122" height="18" rx="4" class="svg-label-bg"/>
+          <text x="945" y="114" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--storage)">切库成功 + kAck</text>
+
+          <!-- kConnect -> kConnected (+CONTINUE) -->
+          <path d="M 570 192 L 882 214" fill="none" stroke="var(--storage)" stroke-width="1.9" marker-end="url(#fm-g)"/>
+          <rect x="666" y="191" width="156" height="19" rx="4" class="svg-label-bg"/>
+          <text x="744" y="204" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--storage)">+CONTINUE（WAL 连续命中）</text>
+
+          <!-- kConnected -> kConnect (Gap / Disconnect) -->
+          <path d="M 940 270 L 940 302 L 465 302 L 465 224" fill="none" stroke="var(--danger)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#fm-r)"/>
+          <rect x="562" y="291" width="294" height="20" rx="4" class="svg-label-bg"/>
+          <text x="709" y="305" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--danger)">断链/超时重连，或 kResyncRequired/seq 断洞置 force_full_sync</text>
+        </svg>
+      </div>
+    </div>
+
+    <!-- Wire Protocol Table -->
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>帧类型 (<code>FrameType</code>)</th>
+            <th>操作码</th>
+            <th>方向</th>
+            <th>载荷格式（大端序）</th>
+            <th>校验与故障处理规则</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>kFileHeader</code></td>
+            <td><code>0x01</code></td>
+            <td>Master → Replica</td>
+            <td><code>[name_len:2B][name][file_size:8B][crc32:4B]</code> + 原始文件字节流</td>
+            <td><code>IsSafeCheckpointFilename</code> 拒绝 <code>/</code>、<code>\</code>、<code>..</code>、<code>\0</code>；流式累加 IEEE CRC32 校验失败则中止并退避重试。</td>
+          </tr>
+          <tr>
+            <td><code>kFullSyncEnd</code></td>
+            <td><code>0x02</code></td>
+            <td>Master → Replica</td>
+            <td><code>[exact_seq:8B]</code></td>
+            <td>校验与握手 <code>+FULLRESYNC</code> 声明的 <code>exact_seq</code> 一致后，执行 <code>SwapFromCheckpoint</code>。</td>
+          </tr>
+          <tr>
+            <td><code>kWalOp</code></td>
+            <td><code>0x03</code></td>
+            <td>Master → Replica</td>
+            <td><code>[seq_start:8B][seq_end:8B][len:4B][WalOp][crc32:4B]</code></td>
+            <td>拒绝 <code>seq_end &lt; seq_start</code>、<code>len &gt; 128 MiB</code>、CRC32 错、非法 <code>NaN</code> 分数；若 <code>seq_start - 1 != cur_offset</code> 强制回退全量。</td>
+          </tr>
+          <tr>
+            <td><code>kHeartbeat</code></td>
+            <td><code>0x04</code></td>
+            <td>Master → Replica</td>
+            <td><code>[master_latest_seq:8B]</code>（空闲 200ms 周期）</td>
+            <td>保持链路活跃并触发从库回报当前 <code>kAck</code>，驱动主库 <code>INFO replication</code> 延迟统计。</td>
+          </tr>
+          <tr>
+            <td><code>kResyncRequired</code></td>
+            <td><code>0x05</code></td>
+            <td>Master → Replica</td>
+            <td><code>[msg_len:2B][msg]</code></td>
+            <td>主库 <code>WalStream</code> 检测到 WAL 断洞时发送；从库置 <code>force_full_sync = true</code> 立即重连触发全量。</td>
+          </tr>
+          <tr>
+            <td><code>kAck</code></td>
+            <td><code>0x10</code></td>
+            <td>Replica → Master</td>
+            <td><code>[applied_seq:8B]</code></td>
+            <td>全量切库后或每条 <code>kWalOp</code>/<code>kHeartbeat</code> 后回传；主库非阻塞排空更新 <code>ack_offset</code> 与 <code>lag</code>。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="links">
+      <strong>源码、形式化证明与验证入口：</strong>
       <a href="src/replication/replication_manager.h">src/replication/replication_manager.h</a>
       <a href="src/replication/replication_manager.cpp">src/replication/replication_manager.cpp</a>
       <a href="src/replication/repl_protocol.h">src/replication/repl_protocol.h</a>
-      <a href="tests/test_wal_op.cpp">tests/test_wal_op.cpp</a>
-      <a href="tests/test_repl_protocol.cpp">tests/test_repl_protocol.cpp</a>
-      <a href="tests/test_replication_e2e.cpp">tests/test_replication_e2e.cpp</a>
+      <a href="src/replication/repl_protocol.cpp">src/replication/repl_protocol.cpp</a>
+      <a href="src/storage/replication_storage.cpp">src/storage/replication_storage.cpp</a>
+      <a href="spec/lean/ReplSpec.lean">spec/lean/ReplSpec.lean</a>
+      <a href="tests/verify_replication_consistency.py">tests/verify_replication_consistency.py</a>
       <a href="DECISIONS.md#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync">DECISIONS.md#D005</a>
     </div>
   </section>
 
-  <!-- 6. Shutdown Lifecycle & Failure Boundaries -->
+  <!-- 6. Lifecycle Flow Bars, Runtime Dependencies & Red Lines -->
   <section id="lifecycle">
-    <h2>6. 生命周期、优雅退出顺序与故障边界</h2>
-    <div class="grid-2">
+    <div class="sec-head">
+      <h2>6. 生命周期嵌套顺序、运行时依赖清单与架构边界</h2>
+      <span class="sec-tag">结构化流程条与依赖契约</span>
+    </div>
+    <p class="lead">
+      启动与退出严格呈嵌套逆序，确保 <code>IoWorker</code> 协程栈上的 <code>PendingRequest</code> 与 <code>ReplicationManager</code> 从库重放任务均在 <code>ShardExecutor</code> 和 RocksDB 销毁前安全排空。
+    </p>
+
+    <!-- Linear Startup Flow Bar -->
+    <div class="flow-block">
+      <div class="flow-title"><span class="badge b-blue">启动顺序</span> <code>src/main.cpp:RunMain()</code></div>
+      <div class="flow-bar">
+        <div class="flow-step">
+          <span class="step-num">STEP 1</span>
+          <strong>StorageEngine::Open</strong>
+          <p><code>CleanupTransientDirs</code> 自动恢复中断切库的 <code>.old</code>；打开 4 CF + 共享缓存 + <code>ArchivedWalTrimmer</code>；恢复 <code>self_repl_id</code> 与 <code>min_version</code>。</p>
+        </div>
+        <div class="flow-step">
+          <span class="step-num">STEP 2</span>
+          <strong>ShardExecutor::Start</strong>
+          <p>启动 <code>M</code> 个 RocksDB 工作线程与 1:1 <code>MpscBlockQueue</code>；显式预留 <code>io_threads + 1</code> 生产者槽（槽 <code>N</code> 归复制模块）。</p>
+        </div>
+        <div class="flow-step">
+          <span class="step-num">STEP 3</span>
+          <strong>KvStoreServer::Start</strong>
+          <p>绑定 TCP 监听端口，启动 <code>N</code> 个 <code>IoWorker</code>（各自初始化 <code>libco</code> <code>ThreadEnv</code> 与 <code>DispatcherCoroutine</code>）及 <code>Accept</code> 线程。</p>
+        </div>
+        <div class="flow-step">
+          <span class="step-num">STEP 4</span>
+          <strong>ReplicationManager::Start</strong>
+          <p>记录实际 <code>BoundPort()</code>，恢复持久化 <code>replica_state</code>；若配置 <code>--replicaof</code>（构造期已启用只读）则启动从库同步线程（<code>RunReplicaLoop</code>）。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Linear Shutdown Flow Bar -->
+    <div class="flow-block">
+      <div class="flow-title"><span class="badge b-red">优雅停机顺序</span> <code>SIGINT / SIGTERM → 严格逆序排空</code></div>
+      <div class="flow-bar">
+        <div class="flow-step step-stop">
+          <span class="step-num">STOP 1</span>
+          <strong>KvStoreServer::Stop</strong>
+          <p>先停 <code>Accept</code> 线程关闭监听；取消空闲连接 <code>FdWatcher</code>，等待所有在途 RocksDB 请求完成后 <code>join</code> 全部 <code>IoWorker</code>。</p>
+        </div>
+        <div class="flow-step step-stop">
+          <span class="step-num">STOP 2</span>
+          <strong>ReplicationManager::Stop</strong>
+          <p>先于 <code>ShardExecutor</code> 停止：取消并 <code>join</code> 从库同步线程（<code>replica_thread</code>）与全部 <code>FeedSession</code> 线程，确保无残留重放任务。</p>
+        </div>
+        <div class="flow-step step-stop">
+          <span class="step-num">STOP 3</span>
+          <strong>ShardExecutor::Stop</strong>
+          <p>置位 <code>stopping</code>、唤醒全部队列消费者，排空已入队任务后 <code>join</code> 全部 <code>M</code> 个分片工作线程。</p>
+        </div>
+        <div class="flow-step step-stop">
+          <span class="step-num">STOP 4</span>
+          <strong>storage.reset()</strong>
+          <p>按序销毁 <code>repl_cf</code> / <code>zset_score_cf</code> / <code>metadata_cf</code> / <code>default_cf</code> 四个 CF 句柄并关闭 RocksDB。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Runtime & Build Dependencies Inventory -->
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>运行时 / 构建依赖</th>
+            <th>归属模块与启用条件</th>
+            <th>用途与交互边界</th>
+            <th>架构红线 / 约束</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RocksDB v11.12</strong>（<code>third_party/rocksdb</code>）</td>
+            <td>仅 <code>src/storage/</code> 私有链接（常驻）</td>
+            <td>4-CF 持久化存储、共享 LRU Cache、<code>Checkpoint</code>、<code>GetUpdatesSince</code> WAL 尾随与 Flush 回调。</td>
+            <td>静态编译（C++20 仅限 RocksDB）；禁外部压缩库；严禁在 <code>src/storage/</code> 外包含 <code>&lt;rocksdb/...&gt;</code>。</td>
+          </tr>
+          <tr>
+            <td><strong>libco</strong>（外部 <code>LIBCO_DIR</code>）</td>
+            <td>仅 <code>src/server/</code> 私有链接（常驻）</td>
+            <td>每连接轻量协程、<code>co::FdWatcher</code> 非阻塞 kqueue/epoll 事件驱动、单线程 <code>co::CoCond</code>。</td>
+            <td><strong>严禁链接 <code>co_hook_sys_call.cpp</code></strong>；<code>server.h</code> 禁含 <code>libco</code> 头文件；所有协程对象严格限本 <code>IoWorker</code> 线程。</td>
+          </tr>
+          <tr>
+            <td><strong>POSIX TCP Socket / Poll / Pipe</strong></td>
+            <td><code>src/server/</code>、<code>src/replication/</code>（常驻）</td>
+            <td>监听端口（默认 <code>127.0.0.1:6379</code>，复用 RESP2 与 <code>PSYNC</code>）、<code>Accept</code> <code>poll</code>、跨线程 <code>wakeup_fds_</code>。</td>
+            <td>默认最大并发连接 <code>4096</code>；<code>RespParser</code> 限单 bulk ≤ 64 MiB、单行 ≤ 64 KiB、数组长度 ≤ 1M。</td>
+          </tr>
+          <tr>
+            <td><strong>本地文件系统目录</strong>（<code>--db-path</code>）</td>
+            <td><code>src/storage/</code>、<code>src/replication/</code>（常驻）</td>
+            <td><code>db_path</code>（SST/MANIFEST/WAL）、<code>db_path/archive/*.log</code>、同级瞬态目录 <code>db_path.checkpoints/</code>、<code>db_path.staging_*</code>、<code>db_path.old</code>。</td>
+            <td>受 <code>--wal-ttl-seconds</code>（默认 <code>3600</code>）与 <code>--wal-size-limit-mb</code>（默认 <code>512</code>）约束；启动自动清理瞬态目录。</td>
+          </tr>
+          <tr>
+            <td><strong>验证与形式化工具链（非运行时）</strong></td>
+            <td>仅 <code>tests/</code> 与 <code>spec/lean/</code>（按需触发）</td>
+            <td>CTest + Redis Tcl（<code>make test</code>）、SIGKILL 混沌（<code>make verify-repl</code>）、ASan/UBSan/TSan、Lean 4 / GenMC / libFuzzer / Docker Redis 差分（D008）。</td>
+            <td>完全解耦于 <code>src/</code> 与默认构建；提交前必过 <code>make test</code>。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-3">
       <div class="card">
-        <h3>严格嵌套的启动与退出顺序</h3>
+        <h3>4 条不可触碰红线</h3>
         <ul>
-          <li><strong>启动：</strong><code>StorageEngine::Open</code> → <code>ShardExecutor::Start</code>（预留 <code>io_threads + 1</code> 生产者槽）→ <code>KvStoreServer::Start</code> → <code>ReplicationManager::Start</code>。</li>
-          <li><strong>退出：</strong><code>KvStoreServer::Stop</code>（停止 Accept 并排空/join 所有 <code>IoWorker</code>）→ <code>ReplicationManager::Stop</code>（停止 <code>ReplicaClient</code> 与全部 <code>FeedSession</code>）→ <code>ShardExecutor::Stop</code>（排空队列并 <code>join</code>）→ 销毁 4 个 CF handle 并关闭 RocksDB。</li>
-          <li><strong>保证：</strong><code>ReplicationManager</code> 先于 <code>ShardExecutor</code> 停机，确保从库重放投递的任务全部完成后才关闭分片线程池；<code>libco</code> 协程栈上 <code>PendingRequest</code> 绝不悬空。</li>
+          <li>不破坏单 <code>WriteBatch</code> 原子性、<code>PutLogData</code> 或 WAL 断洞自动回退全量。</li>
+          <li>不泄漏 RocksDB / <code>libco</code> 边界，不启用 <code>libco</code> 全局 syscall hook。</li>
+          <li>不在归属分片外读写 Key，不削弱无锁 <code>seq_cst</code> Dekker 内存屏障。</li>
+          <li>所有线协议解析严格执行长度、格式与 <code>NaN</code>/整数边界防崩溃。</li>
         </ul>
       </div>
       <div class="card">
-        <h3>已知边界与后续演进点</h3>
+        <h3>明确的非目标与延后项</h3>
         <ul>
-          <li><strong>协议边界：</strong><code>RespParser</code> 限制单 bulk 上限（64 MiB）与数组长度上限；复制协议校验文件单段名称（防路径穿越）与每文件/每帧 CRC32。</li>
-          <li><strong>并发与复制边界：</strong>同 key 操作在单分片线程串行化（含从库重放）；异步复制在主库崩溃丢盘时不承诺零 RPO，但在网络/从库故障恢复后严格保证最终一致性；级联复制与自动选主不在 D005 范围内。</li>
-          <li><strong>空间回收（延后）：</strong><code>DEL</code>/过期后的旧版本 subkey 已被新版本号逻辑隔离，磁盘物理回收将在后续通过 RocksDB <code>CompactionFilter</code> 补齐（见 <code>DECISIONS.md#D003</code>）。</li>
+          <li><strong>后台 GC 延后（D003）：</strong>已删/过期旧版本 subkey 待后续 <code>CompactionFilter</code> 回收。</li>
+          <li><strong>命令面边界（D003）：</strong>不支持 <code>MULTI</code>/Lua/PubSub/<code>SELECT</code>/<code>SCAN</code>/<code>RENAME</code>/原子 <code>MSET</code>。</li>
+          <li><strong>复制边界（D005）：</strong>不支持级联从库、<code>WAIT</code> 半同步、自动选主；运行期 <code>REPLICAOF</code> 同步执行（待下沉）。</li>
         </ul>
       </div>
+      <div class="card">
+        <h3>核心验证入口</h3>
+        <ul>
+          <li>全量回归门禁：<code>make test</code>（9 套 C++ 测试 + Redis 6.0 Tcl）</li>
+          <li>内存与并发检测：<code>make test-asan</code> / <code>make test-tsan</code></li>
+          <li>主从混沌验证：<code>make verify-repl</code>（含 SIGKILL）</li>
+          <li>独立形式化/差分（D008）：<code>make spec-proof</code> / <code>spec-genmc</code> / <code>spec-fuzz</code> / <code>spec-diff-redis</code></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="links">
+      <strong>构建、决策与文档入口：</strong>
+      <a href="CMakeLists.txt">CMakeLists.txt</a>
+      <a href="Makefile">Makefile</a>
+      <a href="docs/v1-implementation-plan.md">docs/v1-implementation-plan.md</a>
+      <a href="docs/benchmark-report.md">docs/benchmark-report.md</a>
+      <a href="DECISIONS.md#d003-deferred-background-compaction-gc-and-scoped-v1-command-surface">DECISIONS.md#D003</a>
+      <a href="DECISIONS.md#d004-rocksdb-as-git-submodule-and-external-local-libco-linkage">DECISIONS.md#D004</a>
+      <a href="DECISIONS.md#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential">DECISIONS.md#D008</a>
     </div>
   </section>
 </main>
 
+<footer>
+  <span>kvstore_server 架构图 · 与当前仓库实现（D001–D008）同步 · 零外部 CDN 依赖</span>
+  <span>支持键盘 Tab 导航、浅/深色主题切换与分层路径过滤</span>
+</footer>
+
 <script>
-(function() {
-  const buttons = document.querySelectorAll('.stepper button');
-  const groups = document.querySelectorAll('.seq-step');
-  const desc = document.getElementById('step-desc');
-  const texts = {
-    0: '<strong>全链路不变量：</strong>协程在 <code>Timedwait(-1)</code> 期间栈帧保持存活，因此 <code>PendingRequest</code>、8 字节 SBO 任务上下文与输出缓冲可直接复用在协程栈上（零请求级堆分配）；连续 pipeline 窗口（至多 256 条）按分片聚批投递（最多 <code>M</code> 个任务、单次挂起）并由 RocksDB 线程合并为 <code>MultiGet</code> / 合并 <code>WriteBatch</code>，全部回传后按原请求顺序刷出响应。',
-    1: '<strong>① 收包与解析：</strong>Connection 协程使用非阻塞 <code>::read</code> 读取字节流；遇到 <code>EAGAIN</code> 时通过持久化 <code>co::FdWatcher::waitRead</code> 让出协程，不启用全局 syscall hook。<code>RespParser::TryPop</code> 一次性解析读缓冲中至多 256 条 pipeline 命令。',
-    2: '<strong>② 分片投递与挂起：</strong><code>CommandDispatcher::Classify</code>（零分配 <code>CommandOp</code>）区分本地、单 key 与多 key 命令。连续单 key 窗口按 <code>ShardForKey(key)</code> 聚批为 ≤M 个 8B SBO 任务入队，随后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 挂起一次。',
-    3: '<strong>③ RocksDB 执行与回传：</strong>RocksDB Worker <code>s</code> 独占消费分片队列 <code>s</code>，通过 <code>ExecuteSingleKeyShardBatch</code> 与 64 条纹共享锁执行 <code>MultiGet</code> / 合并 <code>WriteBatch</code>（无从库时 <code>NotifyWriteCommitted</code> 零锁跳过），完成后推入源 <code>IoWorker</code> 完成队列并合并写 wakeup pipe。',
-    4: '<strong>④ 唤醒协程与刷写响应：</strong><code>IoWorker</code> 同线程上的 <code>DispatcherCoroutine</code> 从 wakeup pipe 醒来，排空完成队列，递减 <code>remaining</code> 至 0 时调用 <code>CoCond::Signal()</code> 恢复连接协程；连接协程将本批响应通过非阻塞 <code>WriteAll</code> + <code>waitWrite</code> 刷回客户端。'
+(function () {
+  // 1. Theme toggle (synced with prefers-color-scheme)
+  const root = document.documentElement;
+  const themeBtn = document.getElementById('theme-toggle');
+  const themeLabel = document.getElementById('theme-label');
+  const mediaDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+
+  function currentTheme() {
+    const attr = root.getAttribute('data-theme');
+    if (attr === 'dark' || attr === 'light') return attr;
+    return mediaDark && mediaDark.matches ? 'dark' : 'light';
+  }
+
+  function renderThemeButton(theme) {
+    const isDark = theme === 'dark';
+    themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+    themeLabel.textContent = isDark ? '浅色' : '深色';
+  }
+
+  renderThemeButton(currentTheme());
+  themeBtn.addEventListener('click', () => {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    renderThemeButton(next);
+  });
+
+  // 2. Overview path lens filter
+  const ovButtons = document.querySelectorAll('.ov-filter');
+  const ovGroups = document.querySelectorAll('#overview-svg .ov-group');
+  const ovNote = document.getElementById('ov-lens-note');
+  const ovTexts = {
+    all: '<strong>全部视图：</strong>客户端读/写主链路仅同步等待本地 <code>ShardExecutor → RocksDB</code>，提交即返回；<code>FeedSession</code> 异步复制与 <code>ArchivedWalTrimmer</code> 均运行在独立旁路。唯一会阻塞同 <code>IoWorker</code> 兄弟连接的管理路径是运行期 <code>REPLICAOF</code> / <code>REPLICAOF NO ONE</code>（见 D005 TODO）。',
+    main: '<strong>主链路（同步等待）：</strong><code>TCP → Accept → IoWorker → RespParser / Dispatcher → MpscBlockQueue → ShardExecutor → StorageEngine → RocksDB</code>，提交后经 <code>completions_ + Wakeup Pipe</code> 唤醒原协程返回。主请求<strong>不等待</strong>复制线程或归档 WAL 裁剪。',
+    cond: '<strong>条件分支与控制面：</strong><code>PING</code> 本地返回；从库写由 <code>IoWorker</code> 查 <code>IsReplica()</code> 直接短路 <code>-READONLY</code>；<code>PSYNC</code> 将连接 fd <code>detach</code> 移交给独立 <code>FeedSession</code> 线程；<code>REPLICAOF host port</code> 同步阻塞当前 <code>IoWorker</code> 至旧复制线程退出，<code>REPLICAOF NO ONE</code> 另调 <code>ResetReplId</code>（短暂持 64 锁）。',
+    bypass: '<strong>后台旁路（不阻塞主写）：</strong>① 主库 <code>FeedSession</code> 经 <code>StorageEngine</code> 门面异步读取 Checkpoint 与 <code>WalStream</code> 推送从库；② 从库同步线程（<code>RunReplicaLoop</code>）将 Key 增量 <code>WalOp</code> 经 <code>ShardExecutor</code> 槽 <code>N</code> 串行重放（<code>kNoOp</code> 直写 <code>replica_state</code>），全量切库经 <code>SwapFromCheckpoint</code> 持 64 锁短暂阻塞该从库读写；③ <code>ArchivedWalTrimmer</code> 在 Flush 后裁剪归档 WAL，超前裁剪仅触发滞后从库自动回退全量。'
   };
-  buttons.forEach(btn => {
+
+  ovButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
-      const s = btn.dataset.step;
-      buttons.forEach(b => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
-      groups.forEach(g => {
-        g.style.opacity = (s === '0' || g.dataset.s === s) ? '1' : '0.22';
+      const lens = btn.dataset.lens;
+      ovButtons.forEach((b) => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+      ovGroups.forEach((g) => {
+        const grp = g.dataset.group;
+        const active = lens === 'all' || grp === lens || (lens === 'cond' && g.id === 'layer-io') || (lens === 'bypass' && (g.id === 'layer-storage' || g.id === 'layer-runtime'));
+        g.classList.toggle('dimmed', !active);
+        g.classList.toggle('active-layer', active);
       });
-      desc.innerHTML = texts[s];
+      ovNote.innerHTML = ovTexts[lens];
+      ovNote.classList.toggle('callout-warn', lens === 'cond' || lens === 'bypass');
     });
   });
+
+  // 3. Handshake sequence stepper
+  const seqBtns = document.querySelectorAll('.seq-btn');
+  const seqSteps = document.querySelectorAll('#seq-svg .seq-step');
+  const seqDesc = document.getElementById('seq-desc');
+  const seqTexts = {
+    0: '<strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardBatchTaskCtx</code>（8 字节指针捕获）和 <code>batch_replies</code> 均可零堆分配复用。',
+    1: '<strong>① 收包与窗口切分：</strong><code>ConnectionCoroutine</code> 非阻塞 <code>::read</code>，遇 <code>EAGAIN</code> 通过持久 <code>FdWatcher::waitRead</code> 让出协程。<code>RespParser::TryPop</code> 一次取出至多 256 条命令，<code>CommandDispatcher::Classify</code> 将连续单 Key/本地命令归入批窗口，遇到 <code>kMultiKey</code>/<code>kAdmin</code>/<code>kPsync</code> 则按屏障分段。',
+    2: '<strong>② 按分片聚批与挂起：</strong><code>ExecuteSingleKeyWindow</code> 将窗口内单 Key 命令按 <code>ShardForKey(key)</code> 聚成至多 <code>M</code> 桶，用 8 字节栈指针 <code>ShardBatchTaskCtx*</code> 零堆分配提交至 <code>ShardExecutor::Submit(worker_id_, s, ...)</code>，然后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 仅挂起一次。',
+    3: '<strong>③ 分片批执行：</strong>RocksDB Worker <code>s</code> 独占消费分片 <code>s</code> 队列，<code>ExecuteSingleKeyShardBatch</code> 识别连续同类命令，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>MultiGet</code> 与合并 <code>WriteBatch</code> 执行，RESP 响应直接写入协程栈对应的 <code>replies[k]</code>。',
+    4: '<strong>④ 完成回传与 RC11 屏障：</strong>分片线程调用 <code>PostCompletion(s, &amp;req)</code> 写入 <code>completions_</code> 并通过 <code>wakeup_pending_.exchange(true, seq_cst)</code> 合并写 <code>wakeup_fds_[1]</code>。<code>DispatcherCoroutine</code> 醒来清空管道、置 <code>false(seq_cst)</code> 后执行显式 <code>atomic_thread_fence(seq_cst)</code>（<code>make spec-genmc</code> 验证），杜绝 RC11/ARMv8 StoreLoad 重排导致的 50ms 丢唤醒。',
+    5: '<strong>⑤ 唤醒与保序刷写：</strong><code>DispatcherCoroutine</code> 在同一 <code>IoWorker</code> 线程排空 <code>completions_</code>，将 <code>req.remaining</code> 递减至 0 时调用 <code>req.cond-&gt;Signal()</code>；<code>ConnectionCoroutine</code> 恢复后按原请求到达顺序拼接 <code>out_buf</code>，经非阻塞 <code>WriteAll</code> + <code>waitWrite</code> 刷回客户端。'
+  };
+
+  seqBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const s = btn.dataset.step;
+      seqBtns.forEach((b) => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+      seqSteps.forEach((g) => {
+        const active = s === '0' || g.dataset.s === s;
+        g.classList.toggle('dimmed', !active);
+        g.classList.toggle('active-layer', active);
+      });
+      seqDesc.innerHTML = seqTexts[s];
+    });
+  });
+
+  // 4. Replication tabs (accessible keyboard support)
+  const replTabs = Array.from(document.querySelectorAll('.repl-tab'));
+  function activateTab(target) {
+    replTabs.forEach((tab) => {
+      const selected = tab === target;
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      const panel = document.getElementById(tab.getAttribute('aria-controls'));
+      if (panel) panel.hidden = !selected;
+    });
+  }
+  replTabs.forEach((tab, idx) => {
+    tab.addEventListener('click', () => activateTab(tab));
+    tab.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + replTabs.length) % replTabs.length;
+        replTabs[nextIdx].focus();
+        activateTab(replTabs[nextIdx]);
+      }
+    });
+  });
+
+  // 5. Scroll-spy nav active indicator
+  const navLinks = Array.from(document.querySelectorAll('header nav a'));
+  const sections = navLinks.map((a) => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  if ('IntersectionObserver' in window && sections.length > 0) {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            navLinks.forEach((a) => {
+              a.setAttribute('aria-current', a.getAttribute('href') === '#' + entry.target.id ? 'true' : 'false');
+            });
+          }
+        });
+      },
+      { rootMargin: '-25% 0px -65% 0px', threshold: 0 }
+    );
+    sections.forEach((sec) => observer.observe(sec));
+  }
 })();
 </script>
 </body>
