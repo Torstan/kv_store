@@ -177,11 +177,12 @@ class ReplicationControlAdapter final : public command::ReplicationControl {
 class IoWorker {
  public:
   IoWorker(size_t worker_id, storage::StorageEngine& storage, runtime::ShardExecutor& executor,
-           replication::ReplicationManager* replication, std::atomic<size_t>& active_conn_counter,
-           size_t max_connections)
+           runtime::ShardProducer producer, replication::ReplicationManager* replication,
+           std::atomic<size_t>& active_conn_counter, size_t max_connections)
       : worker_id_(worker_id),
         storage_(storage),
         executor_(executor),
+        producer_(std::move(producer)),
         replication_(replication),
         active_conn_counter_(active_conn_counter),
         max_connections_(max_connections),
@@ -193,6 +194,7 @@ class IoWorker {
 
   ~IoWorker() {
     StopAndJoin();
+    producer_.Reset();
     CloseWakeupPipe();
   }
 
@@ -411,7 +413,7 @@ class IoWorker {
         const size_t shard = shard_ids[i];
         task_ctxs_[shard] = ShardRunTaskCtx{&worker_, shard, fn, ctx, &req};
         ShardRunTaskCtx* ctx_ptr = &task_ctxs_[shard];
-        if (worker_.executor_.Submit(worker_.worker_id_, shard, [ctx_ptr]() {
+        if (worker_.producer_.Submit(shard, [ctx_ptr]() {
               ctx_ptr->fn(ctx_ptr->fn_ctx, ctx_ptr->shard);
               ctx_ptr->self->PostCompletion(ctx_ptr->shard, ctx_ptr->req);
             })) {
@@ -538,6 +540,7 @@ class IoWorker {
   size_t worker_id_{0};
   storage::StorageEngine& storage_;
   runtime::ShardExecutor& executor_;
+  runtime::ShardProducer producer_;
   replication::ReplicationManager* replication_{nullptr};
   std::optional<ReplicationControlAdapter> repl_adapter_;
   std::atomic<size_t>& active_conn_counter_;
@@ -677,12 +680,15 @@ bool KvStoreServer::Start(std::string* error_msg) {
   }
 
   size_t io_count = impl_->config.io_threads > 0 ? impl_->config.io_threads : 1;
-  if (io_count > impl_->executor.MaxProducers()) {
-    impl_->running.store(false, std::memory_order_release);
-    if (error_msg) {
-      *error_msg = "io_threads exceeds ShardExecutor::MaxProducers()";
+  std::vector<runtime::ShardProducer> producers(io_count);
+  for (size_t i = 0; i < io_count; ++i) {
+    if (!impl_->executor.AcquireProducer(&producers[i])) {
+      impl_->running.store(false, std::memory_order_release);
+      if (error_msg) {
+        *error_msg = "insufficient ShardExecutor producer slots for io_threads";
+      }
+      return false;
     }
-    return false;
   }
 
   impl_->listen_fd =
@@ -701,7 +707,8 @@ bool KvStoreServer::Start(std::string* error_msg) {
   impl_->workers.clear();
   impl_->workers.reserve(io_count);
   for (size_t i = 0; i < io_count; ++i) {
-    auto worker = std::make_unique<IoWorker>(i, impl_->storage, impl_->executor, impl_->replication,
+    auto worker = std::make_unique<IoWorker>(i, impl_->storage, impl_->executor,
+                                             std::move(producers[i]), impl_->replication,
                                              impl_->active_conns, impl_->config.max_connections);
     if (!worker->Start(error_msg)) {
       for (auto& w : impl_->workers) w->StopAndJoin();

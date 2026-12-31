@@ -97,11 +97,11 @@ StorageStatus StorageEngine::Impl::ZAddInternal(std::string_view key,
     batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
   }
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kZAdd;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
-  op.score_members = members;
+  op.key = key;
+  op.score_members = &members;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *added_count = added;
@@ -160,11 +160,11 @@ StorageStatus StorageEngine::Impl::ZRemInternal(std::string_view key,
     batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
   }
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kZRem;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
-  op.items = members;
+  op.key = key;
+  op.owned_items = &members;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *removed_count = removed;

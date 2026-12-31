@@ -14,7 +14,6 @@
 namespace kvstore::replication {
 
 struct ReplicationConfig {
-  size_t replica_producer_id{0};
   size_t max_replicas{64};
   std::string initial_master_host;
   uint16_t initial_master_port{0};

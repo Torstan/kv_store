@@ -583,14 +583,22 @@ StorageStatus StorageEngine::Impl::RemoveCompoundSubkeysInternal(
     batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
   }
 
-  WalOp op;
+  WalOpView op;
   op.type = wal_op_type;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
-  op.items = subkeys;
+  op.key = key;
+  op.owned_items = &subkeys;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *removed_count = removed;
+  return StorageStatus::Ok();
+}
+
+StorageStatus StorageEngine::Impl::WriteAndNotifyUnlocked(rocksdb::WriteBatch* batch) {
+  if (!db) return StorageStatus::IoError("storage engine is closed");
+  rocksdb::Status s = db->Write(rocksdb::WriteOptions(), batch);
+  if (!s.ok()) return StorageStatus::IoError(s.ToString());
+  NotifyWriteCommitted();
   return StorageStatus::Ok();
 }
 
@@ -613,15 +621,13 @@ StorageStatus StorageEngine::Impl::CommitWriteBatch(rocksdb::WriteBatch* batch,
     batch->PutLogData(rocksdb::Slice(log_data.data(), log_data.size()));
   }
 
-  rocksdb::Status s = db->Write(rocksdb::WriteOptions(), batch);
-  if (!s.ok()) return StorageStatus::IoError(s.ToString());
-
+  StorageStatus s = WriteAndNotifyUnlocked(batch);
+  if (!s.ok()) return s;
   if (ctx) ctx->batch_committed = true;
-  NotifyWriteCommitted();
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::Impl::WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOp& op,
+StorageStatus StorageEngine::Impl::WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOpView& op,
                                                     WriteContext* ctx) {
   if (ctx && ctx->is_replica_apply) {
     return CommitWriteBatch(batch, {}, ctx);
@@ -650,10 +656,7 @@ StorageStatus StorageEngine::Impl::PersistReplicaStateOnlyUnlocked(std::string_v
   rocksdb::WriteBatch batch;
   batch.Put(repl_cf, rocksdb::Slice(kReplReplicaStateKey.data(), kReplReplicaStateKey.size()),
             encoded_state);
-  rocksdb::Status s = db->Write(rocksdb::WriteOptions(), &batch);
-  if (!s.ok()) return StorageStatus::IoError(s.ToString());
-  NotifyWriteCommitted();
-  return StorageStatus::Ok();
+  return WriteAndNotifyUnlocked(&batch);
 }
 
 }  // namespace kvstore::storage

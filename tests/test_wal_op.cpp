@@ -216,6 +216,38 @@ KV_TEST(WalOpCodecRoundTripAllTypesAndRejectsCorruption) {
     EncodeWalOp(expected, &encoded);
     ASSERT_TRUE(!encoded.empty());
 
+    // Verify direct WalOpView encoding (both view-slice and owned-vector paths) is bit-for-bit
+    // identical to EncodeWalOp(WalOp) across all 14 WalOpTypes.
+    std::vector<FieldValueView> fvs;
+    fvs.reserve(expected.fields.size());
+    for (const auto& fv : expected.fields) fvs.push_back({fv.field, fv.value});
+    std::vector<std::string_view> ivs;
+    ivs.reserve(expected.items.size());
+    for (const auto& it : expected.items) ivs.emplace_back(it);
+
+    WalOpView view;
+    view.type = expected.type;
+    view.write_ts_ms = expected.write_ts_ms;
+    view.key = expected.key;
+    view.value = expected.value;
+    view.expire_at_ms = expected.expire_at_ms;
+    view.delta = expected.delta;
+    view.fields = fvs.data();
+    view.field_count = fvs.size();
+    view.items = ivs.data();
+    view.item_count = ivs.size();
+    view.score_members = &expected.score_members;
+    std::string encoded_view;
+    EncodeWalOp(view, &encoded_view);
+    EXPECT_EQ(encoded_view, encoded);
+    if (!expected.items.empty()) {
+      view.items = nullptr;
+      view.item_count = 0;
+      view.owned_items = &expected.items;
+      EncodeWalOp(view, &encoded_view);
+      EXPECT_EQ(encoded_view, encoded);
+    }
+
     WalOp decoded;
     ASSERT_TRUE(DecodeWalOp(encoded, &decoded));
     EXPECT_EQ(decoded.type, expected.type);

@@ -51,17 +51,31 @@ struct FieldValueView {
   std::string_view value;
 };
 
+// Non-owning view over a logical WAL op, used by master storage writes to encode KVOP v1 records
+// with zero heap copies while sharing the same wire encoder as owning WalOp.
+struct WalOpView {
+  WalOpType type{WalOpType::kNoOp};
+  uint64_t write_ts_ms{0};
+  std::string_view key;
+  std::string_view value;
+  uint64_t expire_at_ms{0};
+  int64_t delta{0};
+  const FieldValueView* fields{nullptr};
+  size_t field_count{0};
+  const std::string_view* items{nullptr};
+  size_t item_count{0};
+  const std::vector<std::string>* owned_items{nullptr};
+  const std::vector<ScoreMember>* score_members{nullptr};
+};
+
 // Compact WAL-internal LogData marker for master SET operations (reconstructed from the
 // immediately preceding PutCF on metadata_cf, avoiding double-storing large string values in WAL).
 inline constexpr std::string_view kCompactSetLogMagic = "KVOS";
 inline constexpr uint8_t kCompactSetLogVersion = 1;
 inline constexpr size_t kCompactSetLogBytes = 4 + 1 + 8;
 
+void EncodeWalOp(const WalOpView& op, std::string* out);
 void EncodeWalOp(const WalOp& op, std::string* out);
-void EncodeHSetWalOp(uint64_t write_ts_ms, std::string_view key, const FieldValueView* fields,
-                     size_t count, std::string* out);
-void EncodeSAddWalOp(uint64_t write_ts_ms, std::string_view key, const std::string_view* members,
-                     size_t count, std::string* out);
 bool DecodeWalOp(std::string_view bytes, WalOp* out);
 
 void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]);

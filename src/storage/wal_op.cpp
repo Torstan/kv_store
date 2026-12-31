@@ -71,74 +71,83 @@ bool IsValidWalOpType(uint8_t raw) {
          raw <= static_cast<uint8_t>(WalOpType::kNoOp);
 }
 
-}  // namespace
-
-void EncodeWalOp(const WalOp& op, std::string* out) {
+template <typename FieldPtr, typename ItemPtr>
+void EncodeWalOpCore(WalOpType type, uint64_t write_ts_ms, std::string_view key,
+                     std::string_view value, uint64_t expire_at_ms, int64_t delta, FieldPtr fields,
+                     size_t field_count, ItemPtr items, size_t item_count,
+                     const ScoreMember* score_members, size_t score_member_count,
+                     std::string* out) {
   if (!out) return;
-  WriteWalOpHeader(op.type, op.write_ts_ms, op.key, out);
+  WriteWalOpHeader(type, write_ts_ms, key, out);
 
-  switch (op.type) {
+  switch (type) {
     case WalOpType::kSet:
-      EncodeFixed64BE(op.expire_at_ms, out);
-      AppendLenPrefixed(op.value, out);
+      EncodeFixed64BE(expire_at_ms, out);
+      AppendLenPrefixed(value, out);
       break;
     case WalOpType::kDel:
     case WalOpType::kLPop:
     case WalOpType::kNoOp:
       break;
     case WalOpType::kPExpireAt:
-      EncodeFixed64BE(op.expire_at_ms, out);
+      EncodeFixed64BE(expire_at_ms, out);
       break;
     case WalOpType::kIncrBy:
-      EncodeFixed64BE(static_cast<uint64_t>(op.delta), out);
+      EncodeFixed64BE(static_cast<uint64_t>(delta), out);
       break;
-    case WalOpType::kHSet:
-      EncodeFixed32BE(static_cast<uint32_t>(op.fields.size()), out);
-      for (const auto& fv : op.fields) {
-        AppendLenPrefixed(fv.field, out);
-        AppendLenPrefixed(fv.value, out);
+    case WalOpType::kHSet: {
+      const size_t count = fields ? field_count : 0;
+      EncodeFixed32BE(static_cast<uint32_t>(count), out);
+      for (size_t i = 0; i < count; ++i) {
+        AppendLenPrefixed(fields[i].field, out);
+        AppendLenPrefixed(fields[i].value, out);
       }
       break;
+    }
     case WalOpType::kHDel:
     case WalOpType::kLPush:
     case WalOpType::kRPush:
     case WalOpType::kSAdd:
     case WalOpType::kSRem:
-    case WalOpType::kZRem:
-      EncodeFixed32BE(static_cast<uint32_t>(op.items.size()), out);
-      for (const auto& item : op.items) {
-        AppendLenPrefixed(item, out);
+    case WalOpType::kZRem: {
+      const size_t count = items ? item_count : 0;
+      EncodeFixed32BE(static_cast<uint32_t>(count), out);
+      for (size_t i = 0; i < count; ++i) {
+        AppendLenPrefixed(items[i], out);
       }
       break;
-    case WalOpType::kZAdd:
-      EncodeFixed32BE(static_cast<uint32_t>(op.score_members.size()), out);
-      for (const auto& sm : op.score_members) {
-        EncodeRawDouble(sm.score, out);
-        AppendLenPrefixed(sm.member, out);
+    }
+    case WalOpType::kZAdd: {
+      const size_t count = score_members ? score_member_count : 0;
+      EncodeFixed32BE(static_cast<uint32_t>(count), out);
+      for (size_t i = 0; i < count; ++i) {
+        EncodeRawDouble(score_members[i].score, out);
+        AppendLenPrefixed(score_members[i].member, out);
       }
       break;
+    }
   }
 }
 
-void EncodeHSetWalOp(uint64_t write_ts_ms, std::string_view key, const FieldValueView* fields,
-                     size_t count, std::string* out) {
-  if (!out) return;
-  WriteWalOpHeader(WalOpType::kHSet, write_ts_ms, key, out);
-  EncodeFixed32BE(static_cast<uint32_t>(count), out);
-  for (size_t i = 0; i < count; ++i) {
-    AppendLenPrefixed(fields[i].field, out);
-    AppendLenPrefixed(fields[i].value, out);
+}  // namespace
+
+void EncodeWalOp(const WalOpView& op, std::string* out) {
+  const ScoreMember* scores = op.score_members ? op.score_members->data() : nullptr;
+  const size_t score_count = op.score_members ? op.score_members->size() : 0;
+  if (op.owned_items) {
+    EncodeWalOpCore(op.type, op.write_ts_ms, op.key, op.value, op.expire_at_ms, op.delta, op.fields,
+                    op.field_count, op.owned_items->data(), op.owned_items->size(), scores,
+                    score_count, out);
+  } else {
+    EncodeWalOpCore(op.type, op.write_ts_ms, op.key, op.value, op.expire_at_ms, op.delta, op.fields,
+                    op.field_count, op.items, op.item_count, scores, score_count, out);
   }
 }
 
-void EncodeSAddWalOp(uint64_t write_ts_ms, std::string_view key, const std::string_view* members,
-                     size_t count, std::string* out) {
-  if (!out) return;
-  WriteWalOpHeader(WalOpType::kSAdd, write_ts_ms, key, out);
-  EncodeFixed32BE(static_cast<uint32_t>(count), out);
-  for (size_t i = 0; i < count; ++i) {
-    AppendLenPrefixed(members[i], out);
-  }
+void EncodeWalOp(const WalOp& op, std::string* out) {
+  EncodeWalOpCore(op.type, op.write_ts_ms, op.key, op.value, op.expire_at_ms, op.delta,
+                  op.fields.data(), op.fields.size(), op.items.data(), op.items.size(),
+                  op.score_members.data(), op.score_members.size(), out);
 }
 
 bool DecodeWalOp(std::string_view bytes, WalOp* out) {

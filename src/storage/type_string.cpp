@@ -9,6 +9,22 @@
 
 namespace kvstore::storage {
 
+namespace {
+
+StorageStatus ResolveSetExpireAtMs(const SetOptions& opts, uint64_t now_ms, uint64_t* expire_ms) {
+  *expire_ms = 0;
+  if (!opts.ttl_ms.has_value()) return StorageStatus::Ok();
+  constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (*opts.ttl_ms <= 0 || now_ms >= kMaxExpireMs ||
+      static_cast<uint64_t>(*opts.ttl_ms) > kMaxExpireMs - now_ms) {
+    return StorageStatus::InvalidArgument("ERR invalid expire time in set");
+  }
+  *expire_ms = now_ms + static_cast<uint64_t>(*opts.ttl_ms);
+  return StorageStatus::Ok();
+}
+
+}  // namespace
+
 StorageStatus StorageEngine::Impl::SetWithExpireAtInternal(std::string_view key,
                                                            std::string_view value,
                                                            uint64_t expire_at_ms,
@@ -59,10 +75,10 @@ StorageStatus StorageEngine::Impl::IncrByInternal(std::string_view key, int64_t 
   rocksdb::WriteBatch batch;
   batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded);
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kIncrBy;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
+  op.key = key;
   op.delta = delta;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
@@ -161,14 +177,8 @@ StorageStatus StorageEngine::Set(std::string_view key, std::string_view value,
   auto lk = impl_->db_mu.LockShared();
   const uint64_t now_ms = impl_->NowMs();
   uint64_t expire_ms = 0;
-  if (opts.ttl_ms.has_value()) {
-    constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-    if (*opts.ttl_ms <= 0 || now_ms >= kMaxExpireMs ||
-        static_cast<uint64_t>(*opts.ttl_ms) > kMaxExpireMs - now_ms) {
-      return StorageStatus::InvalidArgument("ERR invalid expire time in set");
-    }
-    expire_ms = now_ms + static_cast<uint64_t>(*opts.ttl_ms);
-  }
+  StorageStatus es = ResolveSetExpireAtMs(opts, now_ms, &expire_ms);
+  if (!es.ok()) return es;
   return impl_->SetWithExpireAtInternal(key, value, expire_ms, now_ms, nullptr);
 }
 
@@ -185,7 +195,6 @@ void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
     return;
   }
   const uint64_t now_ms = impl_->NowMs();
-  constexpr uint64_t kMaxExpireMs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
   rocksdb::WriteBatch batch;
   std::string encoded;
@@ -197,13 +206,10 @@ void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
   for (size_t i = 0; i < n; ++i) {
     const auto& item = items[i];
     uint64_t expire_ms = 0;
-    if (item.opts.ttl_ms.has_value()) {
-      if (*item.opts.ttl_ms <= 0 || now_ms >= kMaxExpireMs ||
-          static_cast<uint64_t>(*item.opts.ttl_ms) > kMaxExpireMs - now_ms) {
-        (*statuses)[i] = StorageStatus::InvalidArgument("ERR invalid expire time in set");
-        continue;
-      }
-      expire_ms = now_ms + static_cast<uint64_t>(*item.opts.ttl_ms);
+    StorageStatus es = ResolveSetExpireAtMs(item.opts, now_ms, &expire_ms);
+    if (!es.ok()) {
+      (*statuses)[i] = std::move(es);
+      continue;
     }
     encoded.clear();
     EncodeStringValue(expire_ms, item.value, &encoded);
@@ -213,17 +219,14 @@ void StorageEngine::SetBatch(const std::vector<SetBatchItem>& items,
   }
 
   if (!has_writes) return;
-  rocksdb::Status ws = impl_->db->Write(rocksdb::WriteOptions(), &batch);
+  StorageStatus ws = impl_->WriteAndNotifyUnlocked(&batch);
   if (!ws.ok()) {
-    const StorageStatus io_err = StorageStatus::IoError(ws.ToString());
     for (size_t i = 0; i < n; ++i) {
       if ((*statuses)[i].ok()) {
-        (*statuses)[i] = io_err;
+        (*statuses)[i] = ws;
       }
     }
-    return;
   }
-  impl_->NotifyWriteCommitted();
 }
 
 StorageStatus StorageEngine::IncrBy(std::string_view key, int64_t delta, int64_t* new_value) {

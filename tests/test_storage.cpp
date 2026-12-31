@@ -614,4 +614,55 @@ KV_TEST(BatchReadWriteApisDuplicateKeysWrongTypeAndHSetOverwritePersistence) {
   }
 }
 
+KV_TEST(BatchWriteNullSliceInputsReturnInvalidArgumentWithoutCrashing) {
+  kvstore::test::TempDir dir("kv_batch_null");
+  auto db = OpenTestDb(dir.Path());
+  ASSERT_TRUE(db != nullptr);
+
+  const FieldValueView valid_fv{"f1", "v1"};
+  std::vector<HSetBatchItem> hitems = {
+      {"good_h1", &valid_fv, 1},
+      {"bad_h", nullptr, 1},
+      {"good_h2", &valid_fv, 1},
+  };
+  std::vector<int64_t> added_counts;
+  std::vector<StorageStatus> statuses;
+  db->HSetBatch(hitems, &added_counts, &statuses);
+  ASSERT_TRUE(statuses.size() == 3);
+  EXPECT_TRUE(statuses[0].ok());
+  EXPECT_EQ(added_counts[0], int64_t{1});
+  EXPECT_EQ(statuses[1].code, StatusCode::kInvalidArgument);
+  EXPECT_EQ(added_counts[1], int64_t{0});
+  EXPECT_TRUE(statuses[2].ok());
+  EXPECT_EQ(added_counts[2], int64_t{1});
+
+  const std::string_view valid_mem = "m1";
+  std::vector<SAddBatchItem> sitems = {
+      {"good_s1", &valid_mem, 1},
+      {"bad_s", nullptr, 1},
+      {"good_s2", &valid_mem, 1},
+  };
+  db->SAddBatch(sitems, &added_counts, &statuses);
+  ASSERT_TRUE(statuses.size() == 3);
+  EXPECT_TRUE(statuses[0].ok());
+  EXPECT_EQ(added_counts[0], int64_t{1});
+  EXPECT_EQ(statuses[1].code, StatusCode::kInvalidArgument);
+  EXPECT_EQ(added_counts[1], int64_t{0});
+  EXPECT_TRUE(statuses[2].ok());
+  EXPECT_EQ(added_counts[2], int64_t{1});
+
+  std::optional<std::string> hv;
+  ASSERT_TRUE(db->HGet("good_h1", "f1", &hv).ok() && hv.has_value());
+  EXPECT_EQ(*hv, std::string("v1"));
+  ASSERT_TRUE(db->HGet("good_h2", "f1", &hv).ok() && hv.has_value());
+  EXPECT_EQ(*hv, std::string("v1"));
+  bool is_mem = false;
+  ASSERT_TRUE(db->SIsMember("good_s1", "m1", &is_mem).ok() && is_mem);
+  ASSERT_TRUE(db->SIsMember("good_s2", "m1", &is_mem).ok() && is_mem);
+
+  int64_t cnt = 0;
+  EXPECT_EQ(db->HSet("good_h1", nullptr, 1, &cnt).code, StatusCode::kInvalidArgument);
+  EXPECT_EQ(db->SAdd("good_s1", nullptr, 1, &cnt).code, StatusCode::kInvalidArgument);
+}
+
 KV_TEST_MAIN()

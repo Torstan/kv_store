@@ -102,6 +102,7 @@ struct ReplicationManager::Impl {
   std::atomic<bool> sync_in_progress{false};
   std::atomic<uint64_t> slave_repl_offset{0};
   std::atomic<bool> replica_cancel{false};
+  runtime::ShardProducer replica_producer;
   std::thread replica_thread;
 
   Impl(ReplicationConfig cfg, storage::StorageEngine& st, runtime::ShardExecutor& ex)
@@ -319,13 +320,13 @@ struct ReplicationManager::Impl {
     bool done = false;
     storage::StorageStatus result = storage::StorageStatus::Ok();
 
-    bool submitted = executor.Submit(config.replica_producer_id, shard,
-                                     [this, &op, &master_id, seq_end, &done, &result]() {
-                                       result = storage.ApplyReplicatedOp(op, master_id, seq_end);
-                                       std::lock_guard<std::mutex> lk(apply_mu);
-                                       done = true;
-                                       apply_cv.notify_one();
-                                     });
+    bool submitted =
+        replica_producer.Submit(shard, [this, &op, &master_id, seq_end, &done, &result]() {
+          result = storage.ApplyReplicatedOp(op, master_id, seq_end);
+          std::lock_guard<std::mutex> lk(apply_mu);
+          done = true;
+          apply_cv.notify_one();
+        });
     if (!submitted) {
       return storage::StorageStatus::IoError("ShardExecutor is stopping");
     }
@@ -500,6 +501,9 @@ bool ReplicationManager::Start() {
   if (impl_->started.load(std::memory_order_acquire)) {
     return true;
   }
+  if (!impl_->executor.AcquireProducer(&impl_->replica_producer)) {
+    return false;
+  }
   impl_->stopping.store(false, std::memory_order_release);
   impl_->started.store(true, std::memory_order_release);
 
@@ -530,6 +534,7 @@ void ReplicationManager::Stop() {
     impl_->stopping.store(true, std::memory_order_release);
   }
   impl_->StopReplicaThread();
+  impl_->replica_producer.Reset();
   impl_->StopAllFeedSessions(/*mark_as_replica=*/false);
 }
 

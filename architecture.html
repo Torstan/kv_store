@@ -736,7 +736,7 @@
           <a href="#queue" class="node-link">
             <rect x="30" y="408" width="356" height="76" rx="8" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.7"/>
             <text x="208" y="430" text-anchor="middle" font-size="13" class="svg-title">MpscBlockQueue 0..M-1</text>
-            <text x="208" y="448" text-anchor="middle" font-size="11" class="svg-sub">槽 0..N-1 供 IoWorker · 槽 N 专供从库重放</text>
+            <text x="208" y="448" text-anchor="middle" font-size="11" class="svg-sub">RAII ShardProducer 独占槽位（IoWorker + 从库）</text>
             <text x="208" y="468" text-anchor="middle" font-size="10.5" class="svg-link-cue">查看分块无锁回收与唤醒详图 →</text>
           </a>
 
@@ -808,7 +808,7 @@
             <rect x="944" y="382" width="250" height="100" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.6"/>
             <text x="1069" y="403" text-anchor="middle" font-size="12.5" class="svg-title">从库同步线程 (RunReplicaLoop)</text>
             <text x="1069" y="421" text-anchor="middle" font-size="10.5" class="svg-sub">连接主库 · 退避重连 100ms→2s</text>
-            <text x="1069" y="438" text-anchor="middle" font-size="10.5" class="svg-sub">Key 增量入槽 N（kNoOp 直写位点）</text>
+            <text x="1069" y="438" text-anchor="middle" font-size="10.5" class="svg-sub">Key 增量交 ShardProducer（kNoOp 直写位点）</text>
             <text x="1069" y="455" text-anchor="middle" font-size="10" fill="var(--danger)">⚠️ 全量切库持 64 锁短暂阻塞该从库</text>
             <text x="1069" y="472" text-anchor="middle" font-size="10" class="svg-link-cue">查看复制协议与状态机详图 →</text>
           </a>
@@ -890,11 +890,11 @@
 
         <!-- Async Replication Bypass Cross-Boundary Edges (Always via ShardExecutor or StorageEngine Facade) -->
         <g id="edges-bypass" class="ov-group" data-group="bypass">
-          <!-- Replica thread -> ShardExecutor (key incremental replay via producer slot N) -->
+          <!-- Replica thread -> ShardExecutor (key incremental replay via RAII ShardProducer) -->
           <path d="M 944 432 L 796 432" fill="none" stroke="var(--async)" stroke-width="2" stroke-dasharray="8 3 2 3" marker-end="url(#arr-async)"/>
           <rect x="806" y="412" width="126" height="34" rx="4" class="svg-label-bg"/>
           <text x="869" y="427" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--async)">Key 增量 WalOp</text>
-          <text x="869" y="440" text-anchor="middle" font-size="9" class="svg-sub">入队 Shard 槽 N</text>
+          <text x="869" y="440" text-anchor="middle" font-size="9" class="svg-sub">RAII ShardProducer 入队</text>
 
           <!-- Replica thread -> StorageEngine Facade (full sync swap + kNoOp direct apply) -->
           <path d="M 944 466 L 866 466 L 866 527 L 752 527 L 752 584" fill="none" stroke="var(--async)" stroke-width="1.9" stroke-dasharray="8 3 2 3" marker-end="url(#arr-async)"/>
@@ -1149,7 +1149,7 @@
     <div class="meta-strip">
       <div class="meta-box">
         <div class="meta-label">双方向复用场景</div>
-        <p>① 请求投递：<code>IoWorker[0..N-1]</code> + 从库重放（<code>replica_producer_id = N</code>）→ <code>Shard[0..M-1]</code>（共 <code>io_threads + 1</code> 槽）；② 完成回传：<code>Shard[0..M-1]</code> → <code>IoWorker[i]</code>（共 <code>M</code> 槽）。</p>
+        <p>① 请求投递：<code>IoWorker[0..N-1]</code> 与从库重放各自通过 <code>ShardExecutor::AcquireProducer</code> 获取独占 RAII <code>ShardProducer</code> 槽位 → <code>Shard[0..M-1]</code>（共 <code>io_threads + 1</code> 槽，消除手算 <code>producer_id</code> 撞车）；② 完成回传：<code>Shard[0..M-1]</code> → <code>IoWorker[i]</code>（共 <code>M</code> 槽）。</p>
       </div>
       <div class="meta-box">
         <div class="meta-label">入口与内存布局</div>
@@ -1271,7 +1271,7 @@
       </div>
       <div class="meta-box">
         <div class="meta-label">原子性与 WAL 约束</div>
-        <p>单命令全部 CF 变更与 <code>PutLogData</code> 在单次 <code>WriteBatch</code> 内原子提交；<code>db_opts.atomic_flush = true</code> 保障跨 CF 持久化一致。</p>
+        <p>单命令全部 CF 变更与零拷贝 <code>WalOpView</code> / <code>KVOS</code> <code>PutLogData</code> 均经 <code>WriteAndNotifyUnlocked</code> 在单次 <code>WriteBatch</code> 内原子提交；<code>db_opts.atomic_flush = true</code> 保障跨 CF 持久化一致。</p>
       </div>
     </div>
 
@@ -1330,14 +1330,14 @@
           <text x="139" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">HSET 无新增字段跳过改 metadata</text>
 
           <rect x="284" y="170" width="268" height="68" rx="7" fill="var(--storage-soft)" stroke="var(--storage)"/>
-          <text x="418" y="190" text-anchor="middle" font-size="11" class="svg-title">2. 原子 WriteBatch + WAL 标记</text>
-          <text x="418" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">主库: SET 附 13B KVOS / 其余附 KVOP v1</text>
-          <text x="418" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">从库重放: 不写 LogData，同批写位点/ver</text>
+          <text x="418" y="190" text-anchor="middle" font-size="11" class="svg-title">2. 原子 WriteBatch + 零拷贝 WAL 标记</text>
+          <text x="418" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">主库: SET 附 13B KVOS / 其余经 WalOpView</text>
+          <text x="418" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">从库重放: 零拷贝跳过编码，同批写位点/ver</text>
 
           <rect x="588" y="170" width="224" height="68" rx="7" fill="var(--surface-alt)" stroke="var(--storage)"/>
-          <text x="700" y="190" text-anchor="middle" font-size="11" class="svg-title">3. db-&gt;Write (MemTable+WAL)</text>
-          <text x="700" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">活跃 WAL 上限 min(128M, limit)（0→128M）</text>
-          <text x="700" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">主请求在提交后立即返回</text>
+          <text x="700" y="190" text-anchor="middle" font-size="11" class="svg-title">3. WriteAndNotifyUnlocked</text>
+          <text x="700" y="206" text-anchor="middle" font-size="9.5" class="svg-sub">统一 !db 守卫 + db-&gt;Write（单/批写收口）</text>
+          <text x="700" y="222" text-anchor="middle" font-size="9.5" class="svg-sub">活跃 WAL 上限 min(128M, limit)，提交即返</text>
 
           <rect x="848" y="170" width="240" height="68" rx="7" fill="var(--async-soft)" stroke="var(--async)"/>
           <text x="968" y="190" text-anchor="middle" font-size="11" class="svg-title">4. NotifyWriteCommitted</text>
@@ -1548,7 +1548,7 @@
 
             <rect x="882" y="150" width="206" height="106" rx="8" fill="var(--runtime-soft)" stroke="var(--runtime)" stroke-width="1.4"/>
             <text x="985" y="170" text-anchor="middle" font-size="11.5" class="svg-title">增量按分片串行重放</text>
-            <text x="985" y="188" text-anchor="middle" font-size="9.8" class="svg-sub">Key op 入 Shard 槽 N (kNoOp 直写)</text>
+            <text x="985" y="188" text-anchor="middle" font-size="9.8" class="svg-sub">Key op 经 ShardProducer 入分片 (kNoOp 直写)</text>
             <text x="985" y="204" text-anchor="middle" font-size="9.8" class="svg-sub">按 op.write_ts_ms 确定性判 TTL</text>
             <text x="985" y="220" text-anchor="middle" font-size="9.8" class="svg-sub">跳过已应用 seq (≤ cur_offset)</text>
             <text x="985" y="236" text-anchor="middle" font-size="9.8" class="svg-sub">同 WriteBatch 落数据+位点+ver</text>
@@ -1615,7 +1615,7 @@
           <!-- State: kConnected -->
           <rect x="886" y="164" width="194" height="106" rx="10" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.8"/>
           <text x="983" y="188" text-anchor="middle" font-size="12.5" class="svg-title">kConnected（在线追平）</text>
-          <text x="983" y="208" text-anchor="middle" font-size="9.8" class="svg-sub">Key op 交槽 N / kNoOp 直写</text>
+          <text x="983" y="208" text-anchor="middle" font-size="9.8" class="svg-sub">Key op 经 ShardProducer / kNoOp 直写</text>
           <text x="983" y="225" text-anchor="middle" font-size="10" class="svg-sub">收 kHeartbeat 回 kAck(offset)</text>
           <text x="983" y="242" text-anchor="middle" font-size="10" fill="var(--storage)">sync_in_progress = false</text>
 
@@ -1754,17 +1754,17 @@
         <div class="flow-step">
           <span class="step-num">STEP 2</span>
           <strong>ShardExecutor::Start</strong>
-          <p>启动 <code>M</code> 个 RocksDB 工作线程与 1:1 <code>MpscBlockQueue</code>；显式预留 <code>io_threads + 1</code> 生产者槽（槽 <code>N</code> 归复制模块）。</p>
+          <p>启动 <code>M</code> 个 RocksDB 工作线程与 1:1 <code>MpscBlockQueue</code>；预分配 <code>io_threads + 1</code> 槽池，由 <code>AcquireProducer</code> 独占签发只移 RAII <code>ShardProducer</code>。</p>
         </div>
         <div class="flow-step">
           <span class="step-num">STEP 3</span>
           <strong>KvStoreServer::Start</strong>
-          <p>绑定 TCP 监听端口，启动 <code>N</code> 个 <code>IoWorker</code>（各自初始化 <code>libco</code> <code>ThreadEnv</code> 与 <code>DispatcherCoroutine</code>）及 <code>Accept</code> 线程。</p>
+          <p>向 <code>ShardExecutor</code> 申请 <code>N</code> 个 <code>ShardProducer</code>（不足即失败回滚），绑定 TCP 监听端口并启动 <code>N</code> 个 <code>IoWorker</code> 及 <code>Accept</code> 线程。</p>
         </div>
         <div class="flow-step">
           <span class="step-num">STEP 4</span>
           <strong>ReplicationManager::Start</strong>
-          <p>记录实际 <code>BoundPort()</code>，恢复持久化 <code>replica_state</code>；若配置 <code>--replicaof</code>（构造期已启用只读）则启动从库同步线程（<code>RunReplicaLoop</code>）。</p>
+          <p>记录实际 <code>BoundPort()</code> 并申请 1 个 <code>ShardProducer</code>（耗尽返回 <code>false</code>），恢复持久化 <code>replica_state</code>；若配置 <code>--replicaof</code>（构造期已启用只读）则启动 <code>RunReplicaLoop</code>。</p>
         </div>
       </div>
     </div>
@@ -1781,7 +1781,7 @@
         <div class="flow-step step-stop">
           <span class="step-num">STOP 2</span>
           <strong>ReplicationManager::Stop</strong>
-          <p>先于 <code>ShardExecutor</code> 停止：取消并 <code>join</code> 从库同步线程（<code>replica_thread</code>）与全部 <code>FeedSession</code> 线程，确保无残留重放任务。</p>
+          <p>先于 <code>ShardExecutor</code> 停止：取消并 <code>join</code> 从库同步线程（<code>replica_thread</code>）后释放 <code>ShardProducer</code>，并停止全部 <code>FeedSession</code> 线程，确保无残留重放任务。</p>
         </div>
         <div class="flow-step step-stop">
           <span class="step-num">STOP 3</span>
@@ -1925,7 +1925,7 @@
     all: '<strong>全部视图：</strong>客户端读/写主链路仅同步等待本地 <code>ShardExecutor → RocksDB</code>，提交即返回；<code>FeedSession</code> 异步复制与 <code>ArchivedWalTrimmer</code> 均运行在独立旁路。唯一会阻塞同 <code>IoWorker</code> 兄弟连接的管理路径是运行期 <code>REPLICAOF</code> / <code>REPLICAOF NO ONE</code>（见 D005 TODO）。',
     main: '<strong>主链路（同步等待）：</strong><code>TCP → Accept → IoWorker → RespParser / CommandPipeline → MpscBlockQueue → ShardExecutor → StorageEngine → RocksDB</code>，提交后经 <code>completions_ + Wakeup Pipe</code> 唤醒原协程返回。主请求<strong>不等待</strong>复制线程或归档 WAL 裁剪。',
     cond: '<strong>条件分支与控制面：</strong><code>PING</code> 本地返回；<code>CommandPipeline</code> 通过 <code>ReplicationControlAdapter</code> 检查 <code>IsReplica()</code> 直接短路 <code>-READONLY</code> 并统一格式化 <code>INFO</code>/<code>ROLE</code>；<code>PSYNC</code> 停止流水线解析并由 <code>IoWorker</code> <code>detach</code> fd 移交独立 <code>FeedSession</code> 线程；<code>REPLICAOF host port</code> 同步阻塞当前 <code>IoWorker</code> 至旧复制线程退出，<code>REPLICAOF NO ONE</code> 另调 <code>ResetReplId</code>（短暂持 64 锁）。',
-    bypass: '<strong>后台旁路（不阻塞主写）：</strong>① 主库 <code>FeedSession</code> 经 <code>StorageEngine</code> RAII <code>CheckpointSnapshot</code> 与 <code>WalStream</code> 异步推送从库；② 从库同步线程（<code>RunReplicaLoop</code>）将 Key 增量 <code>WalOp</code> 经 <code>ShardExecutor</code> 槽 <code>N</code> 串行重放（<code>kNoOp</code> 直写 <code>replica_state</code>），全量切库经 <code>CheckpointStaging::CommitSwap</code> 持 64 锁短暂阻塞该从库读写；③ <code>ArchivedWalTrimmer</code> 在 Flush 后裁剪归档 WAL，超前裁剪仅触发滞后从库自动回退全量。'
+    bypass: '<strong>后台旁路（不阻塞主写）：</strong>① 主库 <code>FeedSession</code> 经 <code>StorageEngine</code> RAII <code>CheckpointSnapshot</code> 与 <code>WalStream</code> 异步推送从库；② 从库同步线程（<code>RunReplicaLoop</code>）将 Key 增量 <code>WalOp</code> 经独占 RAII <code>ShardProducer</code> 串行重放（<code>kNoOp</code> 直写 <code>replica_state</code>），全量切库经 <code>CheckpointStaging::CommitSwap</code> 持 64 锁短暂阻塞该从库读写；③ <code>ArchivedWalTrimmer</code> 在 Flush 后裁剪归档 WAL，超前裁剪仅触发滞后从库自动回退全量。'
   };
 
   ovButtons.forEach((btn) => {
@@ -1950,7 +1950,7 @@
   const seqTexts = {
     0: '<strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardRunTaskCtx</code>（8 字节指针捕获）和 <code>CommandPipeline</code> 复用桶/回复缓冲均可零请求级堆分配复用。',
     1: '<strong>① 收包与窗口切分：</strong><code>ConnectionCoroutine</code> 非阻塞 <code>::read</code>，遇 <code>EAGAIN</code> 通过持久 <code>FdWatcher::waitRead</code> 让出协程。<code>CommandPipeline::Process</code> 一次取出至多 256 条命令，将连续单 Key/本地/错误命令归入批窗口，遇到多 Key/管理命令/<code>PSYNC</code> 则按屏障分段（遇 <code>PSYNC</code> 立即止步不吞后续二进制流）。',
-    2: '<strong>② 按分片聚批与挂起：</strong><code>CommandPipeline</code> 将窗口内单/多 Key 命令按 <code>ShardForKey(key)</code> 聚入连接复用分片桶，经 <code>IoWorkerShardRunner::RunShards</code> 用 8 字节栈指针 <code>ShardRunTaskCtx*</code> 零堆分配提交至 <code>ShardExecutor::Submit(worker_id_, s, ...)</code>，然后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 仅挂起一次。',
+    2: '<strong>② 按分片聚批与挂起：</strong><code>CommandPipeline</code> 将窗口内单/多 Key 命令按 <code>ShardForKey(key)</code> 聚入连接复用分片桶，经 <code>IoWorkerShardRunner::RunShards</code> 用 8 字节栈指针 <code>ShardRunTaskCtx*</code> 零堆分配提交至本线程独占的 <code>ShardProducer::Submit(s, ...)</code>，然后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 仅挂起一次。',
     3: '<strong>③ 分片批执行：</strong>RocksDB Worker <code>s</code> 独占消费分片 <code>s</code> 队列，执行 <code>CommandPipeline</code> 分片批回调并识别连续同类命令，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>MultiGet</code> 与合并 <code>WriteBatch</code> 执行，RESP 响应直接写入连接复用的 <code>replies[k]</code>。',
     4: '<strong>④ 完成回传与 RC11 屏障：</strong>分片线程调用 <code>PostCompletion(s, &amp;req)</code> 写入 <code>completions_</code> 并通过 <code>wakeup_pending_.exchange(true, seq_cst)</code> 合并写 <code>wakeup_fds_[1]</code>。<code>DispatcherCoroutine</code> 醒来清空管道、置 <code>false(seq_cst)</code> 后执行显式 <code>atomic_thread_fence(seq_cst)</code>（<code>make spec-genmc</code> 验证），杜绝 RC11/ARMv8 StoreLoad 重排导致的 50ms 丢唤醒。',
     5: '<strong>⑤ 唤醒与保序刷写：</strong><code>DispatcherCoroutine</code> 在同一 <code>IoWorker</code> 线程排空 <code>completions_</code>，将 <code>req.remaining</code> 递减至 0 时调用 <code>req.cond-&gt;Signal()</code>；<code>ConnectionCoroutine</code> 恢复后按原请求到达顺序拼接 <code>out_buf</code>，经非阻塞 <code>WriteAll</code> + <code>waitWrite</code> 刷回客户端。'

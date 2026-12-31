@@ -23,10 +23,10 @@ StorageStatus StorageEngine::Impl::DeleteInternal(std::string_view key, bool* de
   rocksdb::WriteBatch batch;
   batch.Delete(metadata_cf, rocksdb::Slice(key.data(), key.size()));
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kDel;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
+  op.key = key;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
 
@@ -47,9 +47,9 @@ StorageStatus StorageEngine::Impl::PExpireAtInternal(std::string_view key, uint6
   if (!s.ok()) return s;
 
   rocksdb::WriteBatch batch;
-  WalOp op;
+  WalOpView op;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
+  op.key = key;
 
   if (expire_at_ms == 0 || expire_at_ms <= now_ms) {
     batch.Delete(metadata_cf, rocksdb::Slice(key.data(), key.size()));

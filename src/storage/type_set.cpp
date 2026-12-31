@@ -63,13 +63,13 @@ StorageStatus StorageEngine::Impl::SAddInternal(std::string_view key,
   meta.Encode(&encoded_meta);
   batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
 
-  if (ctx && ctx->is_replica_apply) {
-    s = CommitWriteBatch(&batch, {}, ctx);
-  } else {
-    std::string encoded_op;
-    EncodeSAddWalOp(now_ms, key, members, member_count, &encoded_op);
-    s = CommitWriteBatch(&batch, encoded_op, nullptr);
-  }
+  WalOpView op;
+  op.type = WalOpType::kSAdd;
+  op.write_ts_ms = now_ms;
+  op.key = key;
+  op.items = members;
+  op.item_count = member_count;
+  s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *added_count = added;
   return StorageStatus::Ok();
@@ -91,6 +91,10 @@ void StorageEngine::SAddBatch(const std::vector<SAddBatchItem>& items,
   if (n == 0) return;
 
   auto lk = impl_->db_mu.LockShared();
+  if (!impl_->db) {
+    statuses->assign(n, StorageStatus::IoError("storage engine is closed"));
+    return;
+  }
   const uint64_t now_ms = impl_->NowMs();
 
   struct RunEntry {
@@ -111,9 +115,15 @@ void StorageEngine::SAddBatch(const std::vector<SAddBatchItem>& items,
       ++pos;
       continue;
     }
+    if (!items[pos].members) {
+      (*statuses)[pos] = StorageStatus::InvalidArgument("members input is null");
+      ++pos;
+      continue;
+    }
 
-    const size_t run_end = FindDistinctKeyRunEnd(
-        items, pos, [](const SAddBatchItem& it) { return it.member_count > 0; });
+    const size_t run_end = FindDistinctKeyRunEnd(items, pos, [](const SAddBatchItem& it) {
+      return it.member_count > 0 && it.members != nullptr;
+    });
     const size_t m = run_end - pos;
     std::vector<rocksdb::Slice> meta_slices;
     std::vector<size_t> item_indices;
@@ -207,24 +217,27 @@ void StorageEngine::SAddBatch(const std::vector<SAddBatchItem>& items,
       encoded_meta.clear();
       e.meta.Encode(&encoded_meta);
       batch.Put(impl_->metadata_cf, rocksdb::Slice(item.key.data(), item.key.size()), encoded_meta);
-      EncodeSAddWalOp(now_ms, item.key, item.members, item.member_count, &encoded_op);
+      WalOpView op;
+      op.type = WalOpType::kSAdd;
+      op.write_ts_ms = now_ms;
+      op.key = item.key;
+      op.items = item.members;
+      op.item_count = item.member_count;
+      EncodeWalOp(op, &encoded_op);
       batch.PutLogData(encoded_op);
       (*added_counts)[e.item_idx] = added;
       has_writes = true;
     }
 
     if (has_writes) {
-      rocksdb::Status ws = impl_->db->Write(rocksdb::WriteOptions(), &batch);
+      StorageStatus ws = impl_->WriteAndNotifyUnlocked(&batch);
       if (!ws.ok()) {
-        const StorageStatus io_err = StorageStatus::IoError(ws.ToString());
         for (size_t i = 0; i < m; ++i) {
           if (entries[i].ok && (*added_counts)[entries[i].item_idx] > 0) {
-            (*statuses)[entries[i].item_idx] = io_err;
+            (*statuses)[entries[i].item_idx] = ws;
             (*added_counts)[entries[i].item_idx] = 0;
           }
         }
-      } else {
-        impl_->NotifyWriteCommitted();
       }
     }
 

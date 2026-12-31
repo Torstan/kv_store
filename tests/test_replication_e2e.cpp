@@ -86,7 +86,6 @@ struct ServerNode {
     executor->Start();
 
     ReplicationConfig rcfg;
-    rcfg.replica_producer_id = kIoThreads;
     rcfg.initial_master_host = master_host;
     rcfg.initial_master_port = master_port;
     repl = std::make_unique<ReplicationManager>(rcfg, *storage, *executor);
@@ -971,6 +970,40 @@ KV_TEST(FullSyncSucceedsWithTrailingSlashDbPaths) {
   // Verify no transient .checkpoints or .staging_* directory was created inside live DB dirs.
   EXPECT_FALSE(std::filesystem::exists(m_dir.Path() + "/.checkpoints"));
   EXPECT_FALSE(std::filesystem::exists(s_dir.Path() + "/.staging_1"));
+}
+
+KV_TEST(ReplicationStartFailsClosedWhenShardExecutorProducerSlotsExhausted) {
+  kvstore::test::TempDir dir("repl_no_slot");
+  StorageOptions sopts;
+  sopts.db_path = dir.Path();
+  std::unique_ptr<StorageEngine> storage;
+  ASSERT_TRUE(StorageEngine::Open(sopts, &storage).ok());
+
+  constexpr size_t kIoThreads = 2;
+  // Intentionally allocate only `kIoThreads` producer slots (forgetting the +1 slot for
+  // ReplicationManager): KvStoreServer consumes all slots and ReplicationManager::Start() must fail
+  // cleanly instead of silently sharing slot 0 with IoWorker 0.
+  ShardExecutor executor(/*shard_count=*/2, /*max_producers=*/kIoThreads);
+  executor.Start();
+
+  ReplicationConfig rcfg;
+  ReplicationManager repl(rcfg, *storage, executor);
+
+  ServerConfig scfg;
+  scfg.host = "127.0.0.1";
+  scfg.port = 0;
+  scfg.io_threads = kIoThreads;
+  KvStoreServer server(scfg, *storage, executor, &repl);
+  std::string err;
+  ASSERT_TRUE(server.Start(&err));
+  repl.SetListeningPort(server.BoundPort());
+  EXPECT_FALSE(repl.Start());
+
+  // Stopping the server returns its producer slots so ReplicationManager can subsequently start.
+  server.Stop();
+  EXPECT_TRUE(repl.Start());
+  repl.Stop();
+  executor.Stop();
 }
 
 KV_TEST_MAIN()

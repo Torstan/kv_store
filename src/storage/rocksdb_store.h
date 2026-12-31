@@ -180,9 +180,10 @@ struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding
                                                                std::string* upper_bound,
                                                                rocksdb::Slice* upper_slice) const;
 
+  StorageStatus WriteAndNotifyUnlocked(rocksdb::WriteBatch* batch);
   StorageStatus CommitWriteBatch(rocksdb::WriteBatch* batch, std::string_view log_data,
                                  WriteContext* ctx = nullptr);
-  StorageStatus WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOp& op,
+  StorageStatus WriteBatchWithOp(rocksdb::WriteBatch* batch, const WalOpView& op,
                                  WriteContext* ctx = nullptr);
   StorageStatus WriteBatchWithCompactSet(rocksdb::WriteBatch* batch, uint64_t write_ts_ms,
                                          WriteContext* ctx = nullptr);

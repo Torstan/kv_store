@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -24,6 +25,39 @@ uint64_t Fnv1a64(std::string_view data) noexcept {
 
 }  // namespace
 
+ShardProducer::~ShardProducer() noexcept { Reset(); }
+
+ShardProducer::ShardProducer(ShardProducer&& other) noexcept
+    : owner_(other.owner_), id_(other.id_) {
+  other.owner_ = nullptr;
+  other.id_ = 0;
+}
+
+ShardProducer& ShardProducer::operator=(ShardProducer&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    owner_ = other.owner_;
+    id_ = other.id_;
+    other.owner_ = nullptr;
+    other.id_ = 0;
+  }
+  return *this;
+}
+
+bool ShardProducer::Submit(size_t shard_id, ShardTask task) {
+  if (!owner_) return false;
+  return owner_->SubmitFromProducer(id_, shard_id, std::move(task));
+}
+
+void ShardProducer::Reset() noexcept {
+  if (!owner_) return;
+  ShardExecutor* owner = owner_;
+  const size_t slot = id_;
+  owner_ = nullptr;
+  id_ = 0;
+  owner->ReleaseProducer(slot);
+}
+
 struct ShardExecutor::Impl {
   struct Shard {
     explicit Shard(size_t max_producers) : queue(max_producers) {}
@@ -35,9 +69,14 @@ struct ShardExecutor::Impl {
   size_t max_producers{1};
   std::atomic<bool> started{false};
   std::atomic<bool> stopping{false};
+  std::mutex slots_mu;
+  std::vector<uint8_t> slot_in_use;
   std::vector<std::unique_ptr<Shard>> shards;
 
-  Impl(size_t sc, size_t mp) : shard_count(sc > 0 ? sc : 1), max_producers(mp > 0 ? mp : 1) {
+  Impl(size_t sc, size_t mp)
+      : shard_count(sc > 0 ? sc : 1),
+        max_producers(mp > 0 ? mp : 1),
+        slot_in_use(max_producers, 0) {
     shards.reserve(shard_count);
     for (size_t i = 0; i < shard_count; ++i) {
       shards.push_back(std::make_unique<Shard>(max_producers));
@@ -93,7 +132,28 @@ void ShardExecutor::Stop() {
   }
 }
 
-bool ShardExecutor::Submit(size_t producer_id, size_t shard_id, ShardTask task) {
+bool ShardExecutor::AcquireProducer(ShardProducer* out) {
+  if (!out) return false;
+  out->Reset();
+  std::lock_guard<std::mutex> lk(impl_->slots_mu);
+  for (size_t i = 0; i < impl_->slot_in_use.size(); ++i) {
+    if (impl_->slot_in_use[i] == 0) {
+      impl_->slot_in_use[i] = 1;
+      *out = ShardProducer(this, i);
+      return true;
+    }
+  }
+  return false;
+}
+
+void ShardExecutor::ReleaseProducer(size_t producer_id) noexcept {
+  std::lock_guard<std::mutex> lk(impl_->slots_mu);
+  if (producer_id < impl_->slot_in_use.size()) {
+    impl_->slot_in_use[producer_id] = 0;
+  }
+}
+
+bool ShardExecutor::SubmitFromProducer(size_t producer_id, size_t shard_id, ShardTask task) {
   if (!impl_->started.load(std::memory_order_acquire) ||
       impl_->stopping.load(std::memory_order_acquire)) {
     return false;

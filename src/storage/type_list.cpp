@@ -33,11 +33,11 @@ StorageStatus StorageEngine::Impl::LPushInternal(std::string_view key,
   meta.Encode(&encoded_meta);
   batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kLPush;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
-  op.items = elements;
+  op.key = key;
+  op.owned_items = &elements;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *new_len = static_cast<int64_t>(meta.size);
@@ -67,11 +67,11 @@ StorageStatus StorageEngine::Impl::RPushInternal(std::string_view key,
   meta.Encode(&encoded_meta);
   batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kRPush;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
-  op.items = elements;
+  op.key = key;
+  op.owned_items = &elements;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *new_len = static_cast<int64_t>(meta.size);
@@ -109,10 +109,10 @@ StorageStatus StorageEngine::Impl::LPopInternal(std::string_view key,
     batch.Put(metadata_cf, rocksdb::Slice(key.data(), key.size()), encoded_meta);
   }
 
-  WalOp op;
+  WalOpView op;
   op.type = WalOpType::kLPop;
   op.write_ts_ms = now_ms;
-  op.key.assign(key.data(), key.size());
+  op.key = key;
   s = WriteBatchWithOp(&batch, op, ctx);
   if (!s.ok()) return s;
   *value = std::move(elem);

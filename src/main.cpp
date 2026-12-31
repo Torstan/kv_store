@@ -141,12 +141,11 @@ int RunMain(int argc, char* argv[]) {
     return 1;
   }
 
-  // Reserve producer slot `server_cfg.io_threads` exclusively for ReplicationManager.
+  // Provision `io_threads` producer slots for KvStoreServer plus 1 slot for ReplicationManager.
   kvstore::runtime::ShardExecutor executor(rocksdb_threads, server_cfg.io_threads + 1);
   executor.Start();
 
   kvstore::replication::ReplicationConfig repl_cfg;
-  repl_cfg.replica_producer_id = server_cfg.io_threads;
   repl_cfg.initial_master_host = replica_host;
   repl_cfg.initial_master_port = replica_port;
   kvstore::replication::ReplicationManager replication(repl_cfg, *storage, executor);
@@ -159,7 +158,12 @@ int RunMain(int argc, char* argv[]) {
     return 1;
   }
   replication.SetListeningPort(server.BoundPort());
-  replication.Start();
+  if (!replication.Start()) {
+    std::cerr << "Failed to start replication manager: insufficient ShardExecutor producer slots\n";
+    server.Stop();
+    executor.Stop();
+    return 1;
+  }
 
   std::cout << "kvstore_server listening on " << server_cfg.host << ":" << server.BoundPort()
             << " (db=" << storage_opts.db_path << ", io_threads=" << server_cfg.io_threads

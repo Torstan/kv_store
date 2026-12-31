@@ -25,6 +25,7 @@ using kvstore::replication::ReplFrame;
 using kvstore::storage::FieldValueView;
 using kvstore::storage::WalOp;
 using kvstore::storage::WalOpType;
+using kvstore::storage::WalOpView;
 
 [[noreturn]] void FailContract(const char* msg) {
   std::fprintf(stderr, "[CONTRACT FAIL] %s\n", msg);
@@ -142,21 +143,36 @@ void CheckWalOpBlob(std::string_view blob) {
   if (!kvstore::storage::DecodeWalOp(re, &op2) || !WalOpEquals(op, op2)) {
     FailContract("DecodeWalOp -> EncodeWalOp -> DecodeWalOp round-trip mismatch");
   }
-  if (op.type == WalOpType::kHSet) {
-    std::vector<FieldValueView> views;
-    views.reserve(op.fields.size());
-    for (const auto& fv : op.fields) views.push_back({fv.field, fv.value});
-    std::string fast_re;
-    kvstore::storage::EncodeHSetWalOp(op.write_ts_ms, op.key, views.data(), views.size(), &fast_re);
-    if (fast_re != re) FailContract("EncodeHSetWalOp diverged from EncodeWalOp");
-  }
-  if (op.type == WalOpType::kSAdd) {
-    std::vector<std::string_view> views;
-    views.reserve(op.items.size());
-    for (const auto& m : op.items) views.emplace_back(m);
-    std::string fast_re;
-    kvstore::storage::EncodeSAddWalOp(op.write_ts_ms, op.key, views.data(), views.size(), &fast_re);
-    if (fast_re != re) FailContract("EncodeSAddWalOp diverged from EncodeWalOp");
+
+  std::vector<FieldValueView> field_views;
+  field_views.reserve(op.fields.size());
+  for (const auto& fv : op.fields) field_views.push_back({fv.field, fv.value});
+  std::vector<std::string_view> item_views;
+  item_views.reserve(op.items.size());
+  for (const auto& item : op.items) item_views.emplace_back(item);
+
+  WalOpView view;
+  view.type = op.type;
+  view.write_ts_ms = op.write_ts_ms;
+  view.key = op.key;
+  view.value = op.value;
+  view.expire_at_ms = op.expire_at_ms;
+  view.delta = op.delta;
+  view.fields = field_views.data();
+  view.field_count = field_views.size();
+  view.items = item_views.data();
+  view.item_count = item_views.size();
+  view.score_members = &op.score_members;
+
+  std::string view_re;
+  kvstore::storage::EncodeWalOp(view, &view_re);
+  if (view_re != re) FailContract("EncodeWalOp(WalOpView) diverged from EncodeWalOp(WalOp)");
+  if (!op.items.empty()) {
+    view.items = nullptr;
+    view.item_count = 0;
+    view.owned_items = &op.items;
+    kvstore::storage::EncodeWalOp(view, &view_re);
+    if (view_re != re) FailContract("EncodeWalOp(WalOpView owned_items) diverged");
   }
 }
 

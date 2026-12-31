@@ -316,11 +316,10 @@ StorageStatus StorageEngine::ResetReplId() {
   batch.Put(impl_->repl_cf, rocksdb::Slice(kReplMinVersionKey.data(), kReplMinVersionKey.size()),
             min_ver_buf);
 
-  rocksdb::Status s = impl_->db->Write(rocksdb::WriteOptions(), &batch);
-  if (!s.ok()) return StorageStatus::IoError(s.ToString());
+  StorageStatus ws = impl_->WriteAndNotifyUnlocked(&batch);
+  if (!ws.ok()) return ws;
 
   impl_->self_repl_id = std::move(fresh);
-  impl_->NotifyWriteCommitted();
   return StorageStatus::Ok();
 }
 

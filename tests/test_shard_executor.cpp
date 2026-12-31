@@ -24,7 +24,9 @@ namespace {
 
 class ExecutorShardRunner final : public ShardRunner {
  public:
-  explicit ExecutorShardRunner(ShardExecutor& exec) : exec_(exec) {}
+  explicit ExecutorShardRunner(ShardExecutor& exec) : exec_(exec) {
+    (void)exec_.AcquireProducer(&producer_);
+  }
 
   size_t ShardCount() const noexcept override { return exec_.ShardCount(); }
   size_t ShardForKey(std::string_view key) const noexcept override {
@@ -39,7 +41,7 @@ class ExecutorShardRunner final : public ShardRunner {
     std::condition_variable cv;
     for (size_t i = 0; i < count; ++i) {
       const size_t shard = shard_ids[i];
-      if (exec_.Submit(0, shard, [&, shard, fn, ctx]() {
+      if (producer_.Submit(shard, [&, shard, fn, ctx]() {
             fn(ctx, shard);
             if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
               std::lock_guard<std::mutex> lk(mu);
@@ -62,6 +64,7 @@ class ExecutorShardRunner final : public ShardRunner {
 
  private:
   ShardExecutor& exec_;
+  ShardProducer producer_;
 };
 
 class FakeReplicationControl final : public ReplicationControl {
@@ -124,12 +127,22 @@ KV_TEST(ShardExecutorSameKeySerializedUnderConcurrency) {
   std::mutex done_mu;
   std::condition_variable done_cv;
 
+  std::vector<ShardProducer> handles(kProducers);
+  for (size_t p = 0; p < kProducers; ++p) {
+    ASSERT_TRUE(exec.AcquireProducer(&handles[p]));
+    EXPECT_TRUE(handles[p].Valid());
+    EXPECT_EQ(handles[p].Id(), p);
+  }
+  ShardProducer overflow;
+  EXPECT_FALSE(exec.AcquireProducer(&overflow));
+  EXPECT_FALSE(overflow.Valid());
+
   std::vector<std::thread> producers;
   producers.reserve(kProducers);
   for (size_t p = 0; p < kProducers; ++p) {
     producers.emplace_back([&, p]() {
       for (int i = 0; i < kOpsPerProducer; ++i) {
-        ASSERT_TRUE(exec.Submit(p, exec.ShardForKey("hot_key"), [&]() {
+        ASSERT_TRUE(handles[p].Submit(exec.ShardForKey("hot_key"), [&]() {
           ++non_atomic_counter;
           if (completed.fetch_add(1, std::memory_order_acq_rel) + 1 ==
               static_cast<int>(kProducers) * kOpsPerProducer) {
@@ -151,6 +164,36 @@ KV_TEST(ShardExecutorSameKeySerializedUnderConcurrency) {
     ASSERT_TRUE(finished);
   }
 
+  // Releasing a producer handle returns its slot for reuse and invalidates moved-from handles.
+  handles[1].Reset();
+  EXPECT_FALSE(handles[1].Valid());
+  EXPECT_FALSE(handles[1].Submit(0, []() {}));
+
+  ShardProducer recycled;
+  ASSERT_TRUE(exec.AcquireProducer(&recycled));
+  EXPECT_EQ(recycled.Id(), size_t{1});
+
+  ShardProducer moved = std::move(recycled);
+  EXPECT_FALSE(recycled.Valid());  // NOLINT(bugprone-use-after-move) -- verify moved-from state
+  EXPECT_TRUE(moved.Valid());
+  EXPECT_EQ(moved.Id(), size_t{1});
+
+  std::atomic<bool> recycled_ran{false};
+  {
+    std::mutex mu;
+    std::condition_variable cv;
+    ASSERT_TRUE(moved.Submit(0, [&]() {
+      std::lock_guard<std::mutex> lk(mu);
+      recycled_ran.store(true, std::memory_order_release);
+      cv.notify_one();
+    }));
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(2),
+                            [&]() { return recycled_ran.load(std::memory_order_acquire); }));
+  }
+
+  moved.Reset();
+  handles.clear();
   exec.Stop();
   EXPECT_EQ(non_atomic_counter, static_cast<int64_t>(kProducers) * kOpsPerProducer);
 }
