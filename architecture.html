@@ -713,8 +713,8 @@
           <a href="#handshake" class="node-link">
             <rect x="30" y="186" width="256" height="92" rx="8" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.7"/>
             <text x="158" y="206" text-anchor="middle" font-size="13" class="svg-title">IoWorker 0..N-1 (libco)</text>
-            <text x="158" y="223" text-anchor="middle" font-size="10.5" class="svg-sub">每连接协程 · Pipeline 按分片聚批 (≤256)</text>
-            <text x="158" y="240" text-anchor="middle" font-size="10.5" fill="var(--danger)">从库写短路 -READONLY · 控制面/PSYNC</text>
+            <text x="158" y="223" text-anchor="middle" font-size="10.5" class="svg-sub">每连接协程 · IoWorkerShardRunner (SBO)</text>
+            <text x="158" y="240" text-anchor="middle" font-size="10.5" fill="var(--danger)">ReplicationControlAdapter · PSYNC detach</text>
             <text x="158" y="263" text-anchor="middle" font-size="10.5" class="svg-link-cue">查看协程与聚批时序详图 →</text>
           </a>
 
@@ -725,10 +725,10 @@
           <text x="421" y="263" text-anchor="middle" font-size="10.5" class="svg-sub">src/protocol/resp.h</text>
 
           <rect x="556" y="186" width="236" height="92" rx="8" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.4"/>
-          <text x="674" y="208" text-anchor="middle" font-size="13" class="svg-title">CommandDispatcher</text>
-          <text x="674" y="226" text-anchor="middle" font-size="11" class="svg-sub">命令分类、is_write 标记与校验</text>
-          <text x="674" y="243" text-anchor="middle" font-size="11" class="svg-sub">kAdmin/kPsync 解析 · PING 本地执行</text>
-          <text x="674" y="263" text-anchor="middle" font-size="10.5" class="svg-sub">零复制依赖 · src/command</text>
+          <text x="674" y="208" text-anchor="middle" font-size="13" class="svg-title">CommandPipeline (D009)</text>
+          <text x="674" y="226" text-anchor="middle" font-size="10.5" class="svg-sub">校验 / -READONLY / 全30命令 RESP2</text>
+          <text x="674" y="243" text-anchor="middle" font-size="10.5" class="svg-sub">单/多Key聚批 · ShardRunner+ReplControl</text>
+          <text x="674" y="263" text-anchor="middle" font-size="10.5" class="svg-sub">零 libco &amp; 复制依赖 · src/command</text>
         </g>
 
         <!-- Layer 3 Nodes -->
@@ -847,7 +847,7 @@
           <rect x="220" y="120" width="144" height="19" rx="4" class="svg-label-bg"/>
           <text x="292" y="133" text-anchor="middle" font-size="10" font-weight="600" fill="var(--primary)">轮询分发 client fd</text>
 
-          <!-- IoWorker -> RespParser -> CommandDispatcher -->
+          <!-- IoWorker -> RespParser -> CommandPipeline -->
           <line x1="286" y1="232" x2="312" y2="232" stroke="var(--primary)" stroke-width="1.9" marker-end="url(#arr-primary)"/>
           <line x1="526" y1="232" x2="552" y2="232" stroke="var(--primary)" stroke-width="1.9" marker-end="url(#arr-primary)"/>
 
@@ -874,13 +874,13 @@
           <line x1="438" y1="634" x2="408" y2="634" stroke="var(--storage)" stroke-width="2.1" marker-end="url(#arr-storage)"/>
         </g>
 
-        <!-- Conditional / Control-Plane Edges (Owned by IoWorker, NOT CommandDispatcher) -->
+        <!-- Conditional / Control-Plane Edges (IoWorker ReplicationControlAdapter -> ReplicationManager) -->
         <g id="edges-cond" class="ov-group" data-group="cond">
           <!-- IoWorker -> Replication Control via dedicated Band 2 bottom rail (y=294, zero crossing) -->
           <path d="M 272 278 L 272 294 L 856 294 L 856 236 L 940 236" fill="none" stroke="var(--runtime)" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-runtime)"/>
-          <rect x="802" y="214" width="128" height="38" rx="4" class="svg-label-bg"/>
-          <text x="866" y="229" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--runtime)">IoWorker 查只读</text>
-          <text x="866" y="244" text-anchor="middle" font-size="9.5" fill="var(--danger)">REPLICAOF / INFO</text>
+          <rect x="796" y="214" width="138" height="38" rx="4" class="svg-label-bg"/>
+          <text x="865" y="229" text-anchor="middle" font-size="9.2" font-weight="600" fill="var(--runtime)">ReplicationControl 桥</text>
+          <text x="865" y="244" text-anchor="middle" font-size="9.2" fill="var(--danger)">IsReplica / ROLE / INFO</text>
 
           <!-- PSYNC socket handoff down outer-right rail inside swimlane -->
           <path d="M 1194 258 L 1214 258 L 1214 630 L 1198 630" fill="none" stroke="var(--runtime)" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-runtime)"/>
@@ -945,7 +945,7 @@
             <td>主库写入与延迟不受影响；<code>WalStream</code> 严格校验序列连续性，发现断洞立即发 <code>kResyncRequired</code>，从库自动回退 Checkpoint 全量同步。</td>
           </tr>
           <tr>
-            <td><strong>从库全量切库 (<code>SwapFromCheckpoint</code>)</strong></td>
+            <td><strong>从库全量切库 (<code>CheckpointStaging::CommitSwap</code>)</strong></td>
             <td><span class="badge b-amber">仅阻塞该从库</span></td>
             <td>切库时获取全部 64 条纹独占锁并原子替换目录</td>
             <td>该从库并发读短暂阻塞至目录切换完成；若校验或重开失败，自动回滚至 <code>.old</code> 目录（启动时 <code>CleanupTransientDirs</code> 兜底恢复）。</td>
@@ -954,7 +954,7 @@
             <td><strong>从库写门控 (<code>IsReplica()</code>)</strong></td>
             <td><span class="badge b-purple">条件短路</span></td>
             <td>向从库发送写命令（含 <code>--replicaof</code> 启动瞬间）</td>
-            <td><code>IoWorker</code> 直接短路返回 <code>-READONLY</code>，不进入 <code>ShardExecutor</code> 或 RocksDB，防止主从分叉。</td>
+            <td><code>CommandPipeline</code> 经 <code>ReplicationControl::IsReplica()</code> 直接短路返回 <code>-READONLY</code>，不进入 <code>ShardExecutor</code> 或 RocksDB，防止主从分叉。</td>
           </tr>
           <tr>
             <td><strong>运行期拓扑切换 (<code>REPLICAOF</code>)</strong></td>
@@ -1054,15 +1054,15 @@
         <g class="seq-step" data-s="1">
           <rect x="10" y="70" width="200" height="52" rx="7" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.4"/>
           <text x="110" y="88" text-anchor="middle" font-size="10.2" class="svg-title">① ::read + FdWatcher::waitRead</text>
-          <text x="110" y="102" text-anchor="middle" font-size="9.8" class="svg-sub">RespParser::TryPop (≤256 条)</text>
-          <text x="110" y="115" text-anchor="middle" font-size="9.2" fill="var(--runtime)">Classify 切分单Key窗 / 屏障命令</text>
+          <text x="110" y="102" text-anchor="middle" font-size="9.8" class="svg-sub">CommandPipeline::Process (≤256)</text>
+          <text x="110" y="115" text-anchor="middle" font-size="9.2" fill="var(--runtime)">切分单Key窗 / 多Key / 控制面 / PSYNC</text>
         </g>
 
         <!-- Step 2: Shard Batch Submit & Suspend -->
         <g class="seq-step" data-s="2">
           <line x1="110" y1="156" x2="546" y2="156" stroke="var(--primary)" stroke-width="2" marker-end="url(#s-blue)"/>
           <rect x="148" y="133" width="366" height="19" rx="4" class="svg-label-bg"/>
-          <text x="331" y="146" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--primary)">② 按 Shard 聚批提交 ≤M 个 8B SBO 任务 (ShardBatchTaskCtx*)</text>
+          <text x="331" y="146" text-anchor="middle" font-size="10.3" font-weight="600" fill="var(--primary)">② IoWorkerShardRunner 提交 ≤M 个 8B SBO 任务 (ShardRunTaskCtx*)</text>
 
           <rect x="22" y="168" width="176" height="40" rx="7" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
           <text x="110" y="185" text-anchor="middle" font-size="11" font-weight="700" fill="var(--async)">reply_cond.Timedwait(-1)</text>
@@ -1077,11 +1077,11 @@
 
           <line x1="776" y1="252" x2="999" y2="252" stroke="var(--storage)" stroke-width="2" marker-end="url(#s-green)"/>
           <rect x="802" y="232" width="174" height="18" rx="4" class="svg-label-bg"/>
-          <text x="889" y="244" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">ExecuteSingleKeyShardBatch</text>
+          <text x="889" y="244" text-anchor="middle" font-size="10" font-weight="600" fill="var(--storage)">CommandPipeline 分片批回调</text>
 
           <rect x="914" y="262" width="182" height="44" rx="7" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.4"/>
           <text x="1005" y="279" text-anchor="middle" font-size="10.5" class="svg-title">同类合并 MultiGet / WriteBatch</text>
-          <text x="1005" y="294" text-anchor="middle" font-size="9.5" class="svg-sub">结果直写协程栈 replies[k]</text>
+          <text x="1005" y="294" text-anchor="middle" font-size="9.5" class="svg-sub">结果直写连接复用 replies[k]</text>
         </g>
 
         <!-- Step 4: Completion Post & RC11 Fence -->
@@ -1110,17 +1110,17 @@
     </div>
 
     <div id="seq-desc" class="callout-box" aria-live="polite">
-      <strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardBatchTaskCtx</code>（8 字节指针捕获）和 <code>batch_replies</code> 均可零堆分配复用。
+      <strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardRunTaskCtx</code>（8 字节指针捕获）和 <code>CommandPipeline</code> 复用桶/回复缓冲均可零请求级堆分配复用。
     </div>
 
     <div class="grid-3">
       <div class="card">
         <h3>连续单 Key 窗 vs 屏障命令</h3>
-        <p>连续 <code>kSingleKey</code>/<code>kLocal</code>/<code>kError</code> 由 <code>ExecuteSingleKeyWindow</code> 合并为至多 <code>M</code> 个分片任务并挂起一次；遇到 <code>kMultiKey</code>（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）、<code>kAdmin</code> 或 <code>kPsync</code> 则按序作为屏障单独执行，确保同连接严格保序。</p>
+        <p><code>CommandPipeline::Process</code> 将连续单 Key/本地/错误命令合并为至多 <code>M</code> 个分片任务并经 <code>IoWorkerShardRunner</code> 挂起一次；遇到多 Key（<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code>）、管理命令或 <code>PSYNC</code> 则按序作为屏障执行，确保同连接严格保序。</p>
       </div>
       <div class="card">
         <h3>同分片同类命令自动合批</h3>
-        <p><code>ExecuteSingleKeyShardBatch</code> 扫描分片内连续同类 <code>CommandOp</code>，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>StorageEngine</code> 批接口（<code>MultiGet</code> / 合并 <code>WriteBatch</code>）执行；<code>MGET</code> 在 <code>ExecuteMultiKeyShard</code> 中同样走 <code>GetBatch(nil_on_wrongtype=true)</code>。</p>
+        <p><code>CommandPipeline</code> 分片执行回调扫描分片内连续同类命令，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>StorageEngine</code> 批接口（<code>MultiGet</code> / 合并 <code>WriteBatch</code>）执行；<code>MGET</code>/<code>DEL</code>/<code>EXISTS</code> 同样通过连接级复用分片桶消除每次请求 <code>std::map</code> 分配。</p>
       </div>
       <div class="card">
         <h3>禁用 libco 全局 syscall hook</h3>
@@ -1136,6 +1136,7 @@
       <a href="tests/formal/genmc_ioworker_wakeup_test.c">tests/formal/genmc_ioworker_wakeup_test.c</a>
       <a href="DECISIONS.md#d002-dual-thread-pool-execution-with-per-key-moodycamel-style-mpsc-queues-and-libco-wakeup-pipes">DECISIONS.md#D002</a>
       <a href="DECISIONS.md#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis">DECISIONS.md#D007</a>
+      <a href="DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs">DECISIONS.md#D009</a>
     </div>
   </section>
 
@@ -1357,7 +1358,7 @@
         <g id="st-exclusive-lane">
           <rect x="16" y="316" width="1088" height="90" rx="10" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.4"/>
           <text x="32" y="339" font-size="11.5" font-weight="700" fill="var(--danger)">罕见全局独占路径：StripedSharedMutex::LockUnique()（固定升序获取 0..63 全部条纹，消除死锁）</text>
-          <text x="32" y="361" font-size="10.5" class="svg-sub">① SwapFromCheckpoint：从库全量同步关闭旧 DB、原子 rename 替换目录、校验 seq、写 self_repl_id/replica_state/min_version，失败回滚 .old</text>
+          <text x="32" y="361" font-size="10.5" class="svg-sub">① CheckpointStaging::CommitSwap：从库全量同步关闭旧 DB、原子 rename 替换目录、校验 seq、写 self_repl_id/replica_state/min_version，失败回滚 .old</text>
           <text x="32" y="383" font-size="10.5" class="svg-sub">② ResetReplId：REPLICAOF NO ONE 升主时生成新 repl_id、清除 replica_state 并持久化当前 min_version 下限</text>
         </g>
       </svg>
@@ -1431,6 +1432,7 @@
       <a href="src/storage/wal_op.h">src/storage/wal_op.h</a>
       <a href="DECISIONS.md#d001-kvrocks-style-three-column-family-rocksdb-layout-and-versioned-metadata">DECISIONS.md#D001</a>
       <a href="DECISIONS.md#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding">DECISIONS.md#D006</a>
+      <a href="DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs">DECISIONS.md#D009</a>
     </div>
   </section>
 
@@ -1487,7 +1489,7 @@
 
             <rect x="32" y="136" width="206" height="106" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
             <text x="135" y="157" text-anchor="middle" font-size="11.5" class="svg-title">全量快照 (+FULLRESYNC)</text>
-            <text x="135" y="176" text-anchor="middle" font-size="10" class="svg-sub">CreateCheckpoint (硬链接)</text>
+            <text x="135" y="176" text-anchor="middle" font-size="9.8" class="svg-sub">CheckpointSnapshot (RAII 硬链接)</text>
             <text x="135" y="192" text-anchor="middle" font-size="10" class="svg-sub">OpenForReadOnly 读精确 exact_seq</text>
             <text x="135" y="208" text-anchor="middle" font-size="10" class="svg-sub">计算 max_version (含时钟下限)</text>
             <text x="135" y="224" text-anchor="middle" font-size="10" class="svg-sub">逐文件计算并流式传 CRC32</text>
@@ -1539,7 +1541,7 @@
 
             <rect x="658" y="150" width="206" height="106" rx="8" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.4"/>
             <text x="761" y="171" text-anchor="middle" font-size="11.5" class="svg-title">全量落盘与原子切库</text>
-            <text x="761" y="190" text-anchor="middle" font-size="10" class="svg-sub">写入 db_path.staging_&lt;n&gt; 验 CRC32</text>
+            <text x="761" y="190" text-anchor="middle" font-size="9.8" class="svg-sub">CheckpointStaging (RAII) 验 CRC32</text>
             <text x="761" y="206" text-anchor="middle" font-size="10" class="svg-sub">预校验 staged_seq == exact_seq</text>
             <text x="761" y="222" text-anchor="middle" font-size="10" class="svg-sub">LockUnique(64锁) 原子 rename</text>
             <text x="761" y="238" text-anchor="middle" font-size="10" class="svg-sub">失败回滚 .old · 推进 min_version</text>
@@ -1608,7 +1610,7 @@
           <rect x="652" y="72" width="206" height="84" rx="10" fill="var(--async-soft)" stroke="var(--async)" stroke-width="1.8"/>
           <text x="755" y="96" text-anchor="middle" font-size="12.5" class="svg-title">kSync（全量同步中）</text>
           <text x="755" y="116" text-anchor="middle" font-size="10" class="svg-sub">收 SST/MANIFEST 验 CRC32</text>
-          <text x="755" y="133" text-anchor="middle" font-size="10" class="svg-sub">SwapFromCheckpoint + kAck</text>
+          <text x="755" y="133" text-anchor="middle" font-size="9.8" class="svg-sub">CheckpointStaging::CommitSwap</text>
 
           <!-- State: kConnected -->
           <rect x="886" y="164" width="194" height="106" rx="10" fill="var(--storage-soft)" stroke="var(--storage)" stroke-width="1.8"/>
@@ -1680,7 +1682,7 @@
             <td><code>0x02</code></td>
             <td>Master → Replica</td>
             <td><code>[exact_seq:8B]</code></td>
-            <td>校验与握手 <code>+FULLRESYNC</code> 声明的 <code>exact_seq</code> 一致后，执行 <code>SwapFromCheckpoint</code>。</td>
+            <td>校验与握手 <code>+FULLRESYNC</code> 声明的 <code>exact_seq</code> 一致后，执行 <code>CheckpointStaging::CommitSwap</code>。</td>
           </tr>
           <tr>
             <td><code>kWalOp</code></td>
@@ -1718,12 +1720,15 @@
       <strong>源码、形式化证明与验证入口：</strong>
       <a href="src/replication/replication_manager.h">src/replication/replication_manager.h</a>
       <a href="src/replication/replication_manager.cpp">src/replication/replication_manager.cpp</a>
-      <a href="src/replication/repl_protocol.h">src/replication/repl_protocol.h</a>
-      <a href="src/replication/repl_protocol.cpp">src/replication/repl_protocol.cpp</a>
+      <a href="src/replication/repl_codec.h">src/replication/repl_codec.h</a>
+      <a href="src/replication/repl_codec.cpp">src/replication/repl_codec.cpp</a>
+      <a href="src/replication/repl_transport.h">src/replication/repl_transport.h</a>
+      <a href="src/replication/repl_transport.cpp">src/replication/repl_transport.cpp</a>
       <a href="src/storage/replication_storage.cpp">src/storage/replication_storage.cpp</a>
       <a href="spec/lean/ReplSpec.lean">spec/lean/ReplSpec.lean</a>
       <a href="tests/verify_replication_consistency.py">tests/verify_replication_consistency.py</a>
       <a href="DECISIONS.md#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync">DECISIONS.md#D005</a>
+      <a href="DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs">DECISIONS.md#D009</a>
     </div>
   </section>
 
@@ -1823,14 +1828,14 @@
           </tr>
           <tr>
             <td><strong>本地文件系统目录</strong>（<code>--db-path</code>）</td>
-            <td><code>src/storage/</code>、<code>src/replication/</code>（常驻）</td>
-            <td><code>db_path</code>（SST/MANIFEST/WAL）、<code>db_path/archive/*.log</code>、同级瞬态目录 <code>db_path.checkpoints/</code>、<code>db_path.staging_*</code>、<code>db_path.old</code>。</td>
-            <td>受 <code>--wal-ttl-seconds</code>（默认 <code>3600</code>）与 <code>--wal-size-limit-mb</code>（默认 <code>512</code>）约束；启动自动清理瞬态目录。</td>
+            <td><code>src/storage/</code> 独占目录生命周期（RAII 句柄）；<code>src/replication/</code> 仅流式读写句柄内文件</td>
+            <td>规范化 <code>db_path</code>（SST/MANIFEST/WAL）、<code>db_path/archive/*.log</code>、同级瞬态目录 <code>db_path.checkpoints/</code>、<code>db_path.staging_*</code>、<code>db_path.old</code>。</td>
+            <td>受 <code>--wal-ttl-seconds</code>（默认 <code>3600</code>）与 <code>--wal-size-limit-mb</code>（默认 <code>512</code>）约束；<code>CheckpointSnapshot</code>/<code>CheckpointStaging</code> 析构自动清理，启动兜底清理。</td>
           </tr>
           <tr>
             <td><strong>验证与形式化工具链（非运行时）</strong></td>
             <td>仅 <code>tests/</code> 与 <code>spec/lean/</code>（按需触发）</td>
-            <td>CTest + Redis Tcl（<code>make test</code>）、SIGKILL 混沌（<code>make verify-repl</code>）、ASan/UBSan/TSan、Lean 4 / GenMC / libFuzzer / Docker Redis 差分（D008）。</td>
+            <td>CTest + Redis Tcl（<code>make test</code>）、SIGKILL 混沌（<code>make verify-repl</code>）、ASan/UBSan/TSan、Lean 4 / GenMC / libFuzzer（覆盖 RESP2 / KVOP / KVOS / <code>repl_codec</code>）/ Docker Redis 差分（D008/D009）。</td>
             <td>完全解耦于 <code>src/</code> 与默认构建；提交前必过 <code>make test</code>。</td>
           </tr>
         </tbody>
@@ -1861,7 +1866,7 @@
           <li>全量回归门禁：<code>make test</code>（9 套 C++ 测试 + Redis 6.0 Tcl）</li>
           <li>内存与并发检测：<code>make test-asan</code> / <code>make test-tsan</code></li>
           <li>主从混沌验证：<code>make verify-repl</code>（含 SIGKILL）</li>
-          <li>独立形式化/差分（D008）：<code>make spec-proof</code> / <code>spec-genmc</code> / <code>spec-fuzz</code> / <code>spec-diff-redis</code></li>
+          <li>独立形式化/差分（D008/D009）：<code>make spec-proof</code> / <code>spec-genmc</code> / <code>spec-fuzz</code> / <code>spec-diff-redis</code></li>
         </ul>
       </div>
     </div>
@@ -1875,12 +1880,13 @@
       <a href="DECISIONS.md#d003-deferred-background-compaction-gc-and-scoped-v1-command-surface">DECISIONS.md#D003</a>
       <a href="DECISIONS.md#d004-rocksdb-as-git-submodule-and-external-local-libco-linkage">DECISIONS.md#D004</a>
       <a href="DECISIONS.md#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential">DECISIONS.md#D008</a>
+      <a href="DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs">DECISIONS.md#D009</a>
     </div>
   </section>
 </main>
 
 <footer>
-  <span>kvstore_server 架构图 · 与当前仓库实现（D001–D008）同步 · 零外部 CDN 依赖</span>
+  <span>kvstore_server 架构图 · 与当前仓库实现（D001–D009）同步 · 零外部 CDN 依赖</span>
   <span>支持键盘 Tab 导航、浅/深色主题切换与分层路径过滤</span>
 </footer>
 
@@ -1917,9 +1923,9 @@
   const ovNote = document.getElementById('ov-lens-note');
   const ovTexts = {
     all: '<strong>全部视图：</strong>客户端读/写主链路仅同步等待本地 <code>ShardExecutor → RocksDB</code>，提交即返回；<code>FeedSession</code> 异步复制与 <code>ArchivedWalTrimmer</code> 均运行在独立旁路。唯一会阻塞同 <code>IoWorker</code> 兄弟连接的管理路径是运行期 <code>REPLICAOF</code> / <code>REPLICAOF NO ONE</code>（见 D005 TODO）。',
-    main: '<strong>主链路（同步等待）：</strong><code>TCP → Accept → IoWorker → RespParser / Dispatcher → MpscBlockQueue → ShardExecutor → StorageEngine → RocksDB</code>，提交后经 <code>completions_ + Wakeup Pipe</code> 唤醒原协程返回。主请求<strong>不等待</strong>复制线程或归档 WAL 裁剪。',
-    cond: '<strong>条件分支与控制面：</strong><code>PING</code> 本地返回；从库写由 <code>IoWorker</code> 查 <code>IsReplica()</code> 直接短路 <code>-READONLY</code>；<code>PSYNC</code> 将连接 fd <code>detach</code> 移交给独立 <code>FeedSession</code> 线程；<code>REPLICAOF host port</code> 同步阻塞当前 <code>IoWorker</code> 至旧复制线程退出，<code>REPLICAOF NO ONE</code> 另调 <code>ResetReplId</code>（短暂持 64 锁）。',
-    bypass: '<strong>后台旁路（不阻塞主写）：</strong>① 主库 <code>FeedSession</code> 经 <code>StorageEngine</code> 门面异步读取 Checkpoint 与 <code>WalStream</code> 推送从库；② 从库同步线程（<code>RunReplicaLoop</code>）将 Key 增量 <code>WalOp</code> 经 <code>ShardExecutor</code> 槽 <code>N</code> 串行重放（<code>kNoOp</code> 直写 <code>replica_state</code>），全量切库经 <code>SwapFromCheckpoint</code> 持 64 锁短暂阻塞该从库读写；③ <code>ArchivedWalTrimmer</code> 在 Flush 后裁剪归档 WAL，超前裁剪仅触发滞后从库自动回退全量。'
+    main: '<strong>主链路（同步等待）：</strong><code>TCP → Accept → IoWorker → RespParser / CommandPipeline → MpscBlockQueue → ShardExecutor → StorageEngine → RocksDB</code>，提交后经 <code>completions_ + Wakeup Pipe</code> 唤醒原协程返回。主请求<strong>不等待</strong>复制线程或归档 WAL 裁剪。',
+    cond: '<strong>条件分支与控制面：</strong><code>PING</code> 本地返回；<code>CommandPipeline</code> 通过 <code>ReplicationControlAdapter</code> 检查 <code>IsReplica()</code> 直接短路 <code>-READONLY</code> 并统一格式化 <code>INFO</code>/<code>ROLE</code>；<code>PSYNC</code> 停止流水线解析并由 <code>IoWorker</code> <code>detach</code> fd 移交独立 <code>FeedSession</code> 线程；<code>REPLICAOF host port</code> 同步阻塞当前 <code>IoWorker</code> 至旧复制线程退出，<code>REPLICAOF NO ONE</code> 另调 <code>ResetReplId</code>（短暂持 64 锁）。',
+    bypass: '<strong>后台旁路（不阻塞主写）：</strong>① 主库 <code>FeedSession</code> 经 <code>StorageEngine</code> RAII <code>CheckpointSnapshot</code> 与 <code>WalStream</code> 异步推送从库；② 从库同步线程（<code>RunReplicaLoop</code>）将 Key 增量 <code>WalOp</code> 经 <code>ShardExecutor</code> 槽 <code>N</code> 串行重放（<code>kNoOp</code> 直写 <code>replica_state</code>），全量切库经 <code>CheckpointStaging::CommitSwap</code> 持 64 锁短暂阻塞该从库读写；③ <code>ArchivedWalTrimmer</code> 在 Flush 后裁剪归档 WAL，超前裁剪仅触发滞后从库自动回退全量。'
   };
 
   ovButtons.forEach((btn) => {
@@ -1942,10 +1948,10 @@
   const seqSteps = document.querySelectorAll('#seq-svg .seq-step');
   const seqDesc = document.getElementById('seq-desc');
   const seqTexts = {
-    0: '<strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardBatchTaskCtx</code>（8 字节指针捕获）和 <code>batch_replies</code> 均可零堆分配复用。',
-    1: '<strong>① 收包与窗口切分：</strong><code>ConnectionCoroutine</code> 非阻塞 <code>::read</code>，遇 <code>EAGAIN</code> 通过持久 <code>FdWatcher::waitRead</code> 让出协程。<code>RespParser::TryPop</code> 一次取出至多 256 条命令，<code>CommandDispatcher::Classify</code> 将连续单 Key/本地命令归入批窗口，遇到 <code>kMultiKey</code>/<code>kAdmin</code>/<code>kPsync</code> 则按屏障分段。',
-    2: '<strong>② 按分片聚批与挂起：</strong><code>ExecuteSingleKeyWindow</code> 将窗口内单 Key 命令按 <code>ShardForKey(key)</code> 聚成至多 <code>M</code> 桶，用 8 字节栈指针 <code>ShardBatchTaskCtx*</code> 零堆分配提交至 <code>ShardExecutor::Submit(worker_id_, s, ...)</code>，然后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 仅挂起一次。',
-    3: '<strong>③ 分片批执行：</strong>RocksDB Worker <code>s</code> 独占消费分片 <code>s</code> 队列，<code>ExecuteSingleKeyShardBatch</code> 识别连续同类命令，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>MultiGet</code> 与合并 <code>WriteBatch</code> 执行，RESP 响应直接写入协程栈对应的 <code>replies[k]</code>。',
+    0: '<strong>全链路核心不变量：</strong><code>libco</code> 的 <code>CoCond</code>/<code>FdWatcher</code> 严禁跨线程调用，RocksDB 线程只通过无锁 <code>completions_</code> 与合并 <code>wakeup_fds_[1]</code> 通知源 <code>IoWorker</code> 的 <code>DispatcherCoroutine</code>；连接协程在 <code>Timedwait(-1)</code> 期间栈帧存活，因此 <code>PendingRequest</code>、<code>ShardRunTaskCtx</code>（8 字节指针捕获）和 <code>CommandPipeline</code> 复用桶/回复缓冲均可零请求级堆分配复用。',
+    1: '<strong>① 收包与窗口切分：</strong><code>ConnectionCoroutine</code> 非阻塞 <code>::read</code>，遇 <code>EAGAIN</code> 通过持久 <code>FdWatcher::waitRead</code> 让出协程。<code>CommandPipeline::Process</code> 一次取出至多 256 条命令，将连续单 Key/本地/错误命令归入批窗口，遇到多 Key/管理命令/<code>PSYNC</code> 则按屏障分段（遇 <code>PSYNC</code> 立即止步不吞后续二进制流）。',
+    2: '<strong>② 按分片聚批与挂起：</strong><code>CommandPipeline</code> 将窗口内单/多 Key 命令按 <code>ShardForKey(key)</code> 聚入连接复用分片桶，经 <code>IoWorkerShardRunner::RunShards</code> 用 8 字节栈指针 <code>ShardRunTaskCtx*</code> 零堆分配提交至 <code>ShardExecutor::Submit(worker_id_, s, ...)</code>，然后调用连接复用的 <code>reply_cond.Timedwait(-1)</code> 仅挂起一次。',
+    3: '<strong>③ 分片批执行：</strong>RocksDB Worker <code>s</code> 独占消费分片 <code>s</code> 队列，执行 <code>CommandPipeline</code> 分片批回调并识别连续同类命令，将 <code>GET</code>/<code>SET</code>/<code>HGET</code>/<code>HSET</code>/<code>SISMEMBER</code>/<code>SADD</code> 交由 <code>MultiGet</code> 与合并 <code>WriteBatch</code> 执行，RESP 响应直接写入连接复用的 <code>replies[k]</code>。',
     4: '<strong>④ 完成回传与 RC11 屏障：</strong>分片线程调用 <code>PostCompletion(s, &amp;req)</code> 写入 <code>completions_</code> 并通过 <code>wakeup_pending_.exchange(true, seq_cst)</code> 合并写 <code>wakeup_fds_[1]</code>。<code>DispatcherCoroutine</code> 醒来清空管道、置 <code>false(seq_cst)</code> 后执行显式 <code>atomic_thread_fence(seq_cst)</code>（<code>make spec-genmc</code> 验证），杜绝 RC11/ARMv8 StoreLoad 重排导致的 50ms 丢唤醒。',
     5: '<strong>⑤ 唤醒与保序刷写：</strong><code>DispatcherCoroutine</code> 在同一 <code>IoWorker</code> 线程排空 <code>completions_</code>，将 <code>req.remaining</code> 递减至 0 时调用 <code>req.cond-&gt;Signal()</code>；<code>ConnectionCoroutine</code> 恢复后按原请求到达顺序拼接 <code>out_buf</code>，经非阻塞 <code>WriteAll</code> + <code>waitWrite</code> 刷回客户端。'
   };

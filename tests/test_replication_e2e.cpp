@@ -17,7 +17,8 @@
 #include <vector>
 
 #include "protocol/resp.h"
-#include "replication/repl_protocol.h"
+#include "replication/repl_codec.h"
+#include "replication/repl_transport.h"
 #include "replication/replication_manager.h"
 #include "runtime/shard_executor.h"
 #include "server/server.h"
@@ -85,7 +86,6 @@ struct ServerNode {
     executor->Start();
 
     ReplicationConfig rcfg;
-    rcfg.db_path = db_path;
     rcfg.replica_producer_id = kIoThreads;
     rcfg.initial_master_host = master_host;
     rcfg.initial_master_port = master_port;
@@ -579,11 +579,9 @@ KV_TEST(HighThroughputIncrementalReplay) {
 
 KV_TEST(ReplicaRejectsWalSequenceGapAndPartialOverlapAndResyncs) {
   kvstore::test::TempDir seed_dir("repl_seq_seed");
-  kvstore::test::TempDir ckpt_work("repl_seq_ckpt");
   kvstore::test::TempDir slave_dir("repl_seq_slave");
 
-  const std::string ckpt_dir = ckpt_work.Path() + "/ckpt";
-  CheckpointInfo ckpt_info;
+  CheckpointSnapshot seed_ckpt;
   std::string mock_master_id;
   {
     StorageOptions sopts;
@@ -591,9 +589,11 @@ KV_TEST(ReplicaRejectsWalSequenceGapAndPartialOverlapAndResyncs) {
     std::unique_ptr<StorageEngine> seed_db;
     ASSERT_TRUE(StorageEngine::Open(sopts, &seed_db).ok());
     ASSERT_TRUE(seed_db->Set("seed_k", "seed_v").ok());
-    ASSERT_TRUE(seed_db->CreateCheckpoint(ckpt_dir, &ckpt_info).ok());
+    ASSERT_TRUE(seed_db->CreateCheckpoint(&seed_ckpt).ok());
     mock_master_id = seed_db->ReplId();
   }
+  const std::string& ckpt_dir = seed_ckpt.Dir();
+  const CheckpointInfo& ckpt_info = seed_ckpt.Info();
   ASSERT_TRUE(ckpt_info.exact_seq >= 2);
   ASSERT_TRUE(!ckpt_info.files.empty());
 
@@ -618,40 +618,27 @@ KV_TEST(ReplicaRejectsWalSequenceGapAndPartialOverlapAndResyncs) {
   };
 
   auto send_full_sync = [&](int cfd) -> bool {
-    const std::string hdr = "+FULLRESYNC " + mock_master_id + " " +
-                            std::to_string(ckpt_info.exact_seq) + " " +
-                            std::to_string(ckpt_info.max_version) + " " +
-                            std::to_string(ckpt_info.files.size()) + "\r\n";
+    const std::string hdr = FormatFullResyncReply(mock_master_id, ckpt_info.exact_seq,
+                                                  ckpt_info.max_version, ckpt_info.files.size());
     if (!SendAll(cfd, hdr.data(), hdr.size(), stop_mock)) return false;
     for (const auto& cf : ckpt_info.files) {
       FileHeaderFrame fh{cf.relative_name, cf.size_bytes, cf.crc32};
-      if (!SendFileHeader(cfd, fh, stop_mock)) return false;
-      std::ifstream ifs(std::filesystem::path(ckpt_dir) / cf.relative_name, std::ios::binary);
-      if (!ifs.is_open()) return false;
-      char buf[16 * 1024];
-      uint64_t remaining = cf.size_bytes;
-      while (remaining > 0) {
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), remaining));
-        ifs.read(buf, static_cast<std::streamsize>(want));
-        std::streamsize got = ifs.gcount();
-        if (got <= 0) return false;
-        if (!SendAll(cfd, buf, static_cast<size_t>(got), stop_mock)) return false;
-        remaining -= static_cast<uint64_t>(got);
+      if (!SendCheckpointFile(cfd, std::filesystem::path(ckpt_dir) / cf.relative_name, fh,
+                              stop_mock)) {
+        return false;
       }
     }
     if (!SendU64Frame(cfd, FrameType::kFullSyncEnd, ckpt_info.exact_seq, stop_mock)) return false;
-    uint8_t ack_t = 0;
-    uint64_t ack_seq = 0;
-    return RecvExact(cfd, &ack_t, 1, stop_mock, 5000) &&
-           ack_t == static_cast<uint8_t>(FrameType::kAck) &&
-           RecvU64FrameBody(cfd, &ack_seq, stop_mock) && ack_seq == ckpt_info.exact_seq;
+    ReplFrame ack;
+    return RecvReplFrame(cfd, &ack, stop_mock, 5000) && ack.type == FrameType::kAck &&
+           ack.u64_value == ckpt_info.exact_seq;
   };
 
   auto wait_ack_or_eof = [&](int cfd, uint64_t* ack_out) -> bool {
-    uint8_t t = 0;
-    if (!RecvExact(cfd, &t, 1, stop_mock, 2000)) return false;
-    if (t != static_cast<uint8_t>(FrameType::kAck)) return false;
-    return RecvU64FrameBody(cfd, ack_out, stop_mock);
+    ReplFrame ack;
+    if (!RecvReplFrame(cfd, &ack, stop_mock, 2000) || ack.type != FrameType::kAck) return false;
+    *ack_out = ack.u64_value;
+    return true;
   };
 
   std::thread mock_master([&]() {
@@ -958,6 +945,32 @@ KV_TEST(ReplicaRejectsMalformedFullResyncHeadersAndReconnectsCleanly) {
   EXPECT_EQ(ExtractInfoField(info, "master_link_status"), std::string("down"));
   EXPECT_EQ(ExtractInfoField(info, "master_sync_in_progress"), std::string("0"));
   EXPECT_EQ(ExtractInfoField(info, "slave_repl_offset"), std::string("0"));
+}
+
+KV_TEST(FullSyncSucceedsWithTrailingSlashDbPaths) {
+  kvstore::test::TempDir m_dir("repl_slash_m");
+  kvstore::test::TempDir s_dir("repl_slash_s");
+
+  const std::string master_db_path = m_dir.Path() + "///";
+  const std::string slave_db_path = s_dir.Path() + "/";
+
+  ServerNode master;
+  ASSERT_TRUE(master.Start(master_db_path));
+  TcpRespClient mc;
+  ASSERT_TRUE(mc.Connect(master.port));
+  EXPECT_EQ(mc.Command({"SET", "slash_k", "slash_v"}), "+OK\r\n");
+
+  ServerNode slave;
+  ASSERT_TRUE(slave.Start(slave_db_path, "127.0.0.1", master.port));
+  ASSERT_TRUE(WaitReplicaCaughtUp(master.port, slave.port, 2500));
+
+  TcpRespClient sc;
+  ASSERT_TRUE(sc.Connect(slave.port));
+  EXPECT_EQ(sc.Command({"GET", "slash_k"}), "$7\r\nslash_v\r\n");
+
+  // Verify no transient .checkpoints or .staging_* directory was created inside live DB dirs.
+  EXPECT_FALSE(std::filesystem::exists(m_dir.Path() + "/.checkpoints"));
+  EXPECT_FALSE(std::filesystem::exists(s_dir.Path() + "/.staging_1"));
 }
 
 KV_TEST_MAIN()

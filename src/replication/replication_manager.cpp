@@ -8,7 +8,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -18,9 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "protocol/resp.h"
-#include "replication/repl_protocol.h"
-#include "storage/encoding.h"
+#include "replication/repl_codec.h"
+#include "replication/repl_transport.h"
 #include "storage/wal_op.h"
 
 namespace kvstore::replication {
@@ -43,40 +41,6 @@ int64_t NowSteadyMs() noexcept {
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
-
-std::string EncodePsyncCommand(std::string_view repl_id, uint64_t next_seq,
-                               uint16_t listening_port) {
-  std::string out;
-  protocol::RespEncoder::AppendArrayHeader(&out, 4);
-  protocol::RespEncoder::AppendBulkString(&out, "PSYNC");
-  protocol::RespEncoder::AppendBulkString(&out, repl_id);
-  protocol::RespEncoder::AppendBulkString(&out, std::to_string(next_seq));
-  protocol::RespEncoder::AppendBulkString(&out, std::to_string(listening_port));
-  return out;
-}
-
-std::vector<std::string> SplitSpaces(std::string_view s) {
-  std::vector<std::string> parts;
-  size_t i = 0;
-  while (i < s.size()) {
-    while (i < s.size() && s[i] == ' ') ++i;
-    if (i >= s.size()) break;
-    size_t start = i;
-    while (i < s.size() && s[i] != ' ') ++i;
-    parts.emplace_back(s.substr(start, i - start));
-  }
-  return parts;
-}
-
-struct ScopedDirCleanup {
-  std::filesystem::path dir;
-  bool active{true};
-  ~ScopedDirCleanup() noexcept {
-    if (!active || dir.empty()) return;
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-  }
-};
 
 struct FeedSession {
   uint64_t id{0};
@@ -215,38 +179,12 @@ struct ReplicationManager::Impl {
       int pr = PollReadable(sess->fd, 0, sess->stop);
       if (pr < 0) return false;
       if (pr == 0) return true;
-      uint8_t frame_type = 0;
-      if (!RecvExact(sess->fd, &frame_type, 1, sess->stop, 1000)) return false;
-      if (frame_type != static_cast<uint8_t>(FrameType::kAck)) return false;
-      uint64_t ack_seq = 0;
-      if (!RecvU64FrameBody(sess->fd, &ack_seq, sess->stop)) return false;
-      sess->ack_offset.store(ack_seq, std::memory_order_release);
+      ReplFrame frame;
+      if (!RecvReplFrame(sess->fd, &frame, sess->stop, 1000)) return false;
+      if (frame.type != FrameType::kAck) return false;
+      sess->ack_offset.store(frame.u64_value, std::memory_order_release);
       sess->last_ack_ms.store(NowSteadyMs(), std::memory_order_release);
     }
-  }
-
-  bool StreamCheckpointFile(FeedSession* sess, const std::string& dir,
-                            const storage::CheckpointFile& cf) {
-    FileHeaderFrame hdr{cf.relative_name, cf.size_bytes, cf.crc32};
-    if (!SendFileHeader(sess->fd, hdr, sess->stop)) return false;
-
-    const std::filesystem::path full_path = std::filesystem::path(dir) / cf.relative_name;
-    std::ifstream ifs(full_path, std::ios::binary);
-    if (!ifs.is_open()) return false;
-
-    char buf[64 * 1024];
-    uint64_t sent = 0;
-    while (sent < cf.size_bytes) {
-      if (sess->stop.load(std::memory_order_acquire)) return false;
-      const size_t want =
-          static_cast<size_t>(std::min<uint64_t>(sizeof(buf), cf.size_bytes - sent));
-      ifs.read(buf, static_cast<std::streamsize>(want));
-      std::streamsize got = ifs.gcount();
-      if (got <= 0) return false;
-      if (!SendAll(sess->fd, buf, static_cast<size_t>(got), sess->stop, 10000)) return false;
-      sent += static_cast<uint64_t>(got);
-    }
-    return true;
   }
 
   void RunFeedSession(FeedSession* sess) {
@@ -280,7 +218,7 @@ struct ReplicationManager::Impl {
     }
 
     if (try_incremental) {
-      std::string line = "+CONTINUE " + master_id + "\r\n";
+      const std::string line = FormatContinueReply(master_id);
       if (!SendAll(sess->fd, line.data(), line.size(), sess->stop)) return;
       sync_partial_ok_count.fetch_add(1, std::memory_order_relaxed);
       last_sent_seq = sess->requested_next_seq - 1;
@@ -289,50 +227,45 @@ struct ReplicationManager::Impl {
     } else {
       sess->state.store(static_cast<uint8_t>(FeedState::kFullSync), std::memory_order_release);
       sync_full_count.fetch_add(1, std::memory_order_relaxed);
-      const std::string ckpt_dir = config.db_path + ".checkpoints/ckpt_" + std::to_string(sess->id);
-      ScopedDirCleanup ckpt_cleanup{ckpt_dir, true};
 
-      storage::CheckpointInfo ckpt_info;
-      storage::StorageStatus cs = storage.CreateCheckpoint(ckpt_dir, &ckpt_info);
+      storage::CheckpointSnapshot ckpt;
+      storage::StorageStatus cs = storage.CreateCheckpoint(&ckpt);
       if (!cs.ok()) {
         std::string err_line = "-ERR checkpoint failed: " + cs.message + "\r\n";
         (void)SendAll(sess->fd, err_line.data(), err_line.size(), sess->stop);
         return;
       }
 
-      std::ostringstream oss;
-      oss << "+FULLRESYNC " << master_id << " " << ckpt_info.exact_seq << " "
-          << ckpt_info.max_version << " " << ckpt_info.files.size() << "\r\n";
-      std::string hdr_line = oss.str();
+      const storage::CheckpointInfo& ckpt_info = ckpt.Info();
+      const uint64_t exact_seq = ckpt_info.exact_seq;
+      const std::string hdr_line = FormatFullResyncReply(
+          master_id, exact_seq, ckpt_info.max_version, ckpt_info.files.size());
       if (!SendAll(sess->fd, hdr_line.data(), hdr_line.size(), sess->stop)) return;
 
       for (const auto& cf : ckpt_info.files) {
-        if (!StreamCheckpointFile(sess, ckpt_dir, cf)) return;
+        const FileHeaderFrame hdr{cf.relative_name, cf.size_bytes, cf.crc32};
+        const std::filesystem::path full_path =
+            std::filesystem::path(ckpt.Dir()) / cf.relative_name;
+        if (!SendCheckpointFile(sess->fd, full_path, hdr, sess->stop)) return;
       }
-      if (!SendU64Frame(sess->fd, FrameType::kFullSyncEnd, ckpt_info.exact_seq, sess->stop)) {
+      if (!SendU64Frame(sess->fd, FrameType::kFullSyncEnd, exact_seq, sess->stop)) {
         return;
       }
 
-      uint8_t ack_type = 0;
-      if (!RecvExact(sess->fd, &ack_type, 1, sess->stop, 30000)) return;
-      if (ack_type != static_cast<uint8_t>(FrameType::kAck)) return;
-      uint64_t ack_seq = 0;
-      if (!RecvU64FrameBody(sess->fd, &ack_seq, sess->stop)) return;
-      if (ack_seq != ckpt_info.exact_seq) return;
+      ReplFrame ack_frame;
+      if (!RecvReplFrame(sess->fd, &ack_frame, sess->stop, 30000)) return;
+      if (ack_frame.type != FrameType::kAck || ack_frame.u64_value != exact_seq) return;
 
-      {
-        std::error_code ec;
-        std::filesystem::remove_all(ckpt_dir, ec);
-        ckpt_cleanup.active = false;
-      }
+      // Release hard-linked checkpoint files immediately before entering WAL tailing.
+      ckpt.Reset();
 
-      last_sent_seq = ckpt_info.exact_seq;
+      last_sent_seq = exact_seq;
       sess->ack_offset.store(last_sent_seq, std::memory_order_release);
       sess->last_ack_ms.store(NowSteadyMs(), std::memory_order_release);
       sess->state.store(static_cast<uint8_t>(FeedState::kOnline), std::memory_order_release);
 
       bool gap = false;
-      storage::StorageStatus os = storage.OpenWalStream(ckpt_info.exact_seq + 1, &wal_stream, &gap);
+      storage::StorageStatus os = storage.OpenWalStream(exact_seq + 1, &wal_stream, &gap);
       if (!os.ok() || gap || !wal_stream) {
         (void)SendResyncRequiredFrame(sess->fd, "WAL unavailable after full sync", sess->stop);
         return;
@@ -404,56 +337,29 @@ struct ReplicationManager::Impl {
 
   bool ReceiveFullSync(int fd, const std::string& master_id, uint64_t checkpoint_seq,
                        uint64_t master_max_version, size_t file_count) {
-    static std::atomic<uint64_t> staging_seq{1};
-    const uint64_t nonce = staging_seq.fetch_add(1, std::memory_order_relaxed);
-    const std::string staging_dir = config.db_path + ".staging_" + std::to_string(nonce);
-    ScopedDirCleanup stage_cleanup{staging_dir, true};
+    storage::CheckpointStaging staging;
+    if (!storage.BeginCheckpointStaging(&staging).ok()) return false;
 
-    std::error_code ec;
-    std::filesystem::remove_all(staging_dir, ec);
-    std::filesystem::create_directories(staging_dir, ec);
-    if (ec) return false;
-
-    char buf[64 * 1024];
     for (size_t i = 0; i < file_count; ++i) {
-      uint8_t frame_type = 0;
-      if (!RecvExact(fd, &frame_type, 1, replica_cancel, 15000)) return false;
-      if (frame_type != static_cast<uint8_t>(FrameType::kFileHeader)) return false;
+      ReplFrame hdr_frame;
+      if (!RecvReplFrame(fd, &hdr_frame, replica_cancel, 15000)) return false;
+      if (hdr_frame.type != FrameType::kFileHeader) return false;
 
-      FileHeaderFrame hdr;
-      if (!RecvFileHeaderBody(fd, &hdr, replica_cancel)) return false;
-
-      const std::filesystem::path dst_path = std::filesystem::path(staging_dir) / hdr.relative_name;
-      std::ofstream ofs(dst_path, std::ios::binary | std::ios::trunc);
-      if (!ofs.is_open()) return false;
-
-      uint64_t remaining = hdr.file_size;
-      uint32_t crc = 0;
-      while (remaining > 0) {
-        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), remaining));
-        if (!RecvExact(fd, buf, chunk, replica_cancel, 15000)) return false;
-        ofs.write(buf, static_cast<std::streamsize>(chunk));
-        if (!ofs.good()) return false;
-        crc = storage::Crc32(std::string_view(buf, chunk), crc);
-        remaining -= chunk;
+      const std::filesystem::path dst_path =
+          std::filesystem::path(staging.Dir()) / hdr_frame.file_header.relative_name;
+      if (!RecvCheckpointFile(fd, dst_path, hdr_frame.file_header, replica_cancel, 15000)) {
+        return false;
       }
-      ofs.flush();
-      if (!ofs.good()) return false;
-      ofs.close();
-      if (crc != hdr.crc32) return false;
     }
 
-    uint8_t end_type = 0;
-    if (!RecvExact(fd, &end_type, 1, replica_cancel, 15000)) return false;
-    if (end_type != static_cast<uint8_t>(FrameType::kFullSyncEnd)) return false;
-    uint64_t end_seq = 0;
-    if (!RecvU64FrameBody(fd, &end_seq, replica_cancel)) return false;
-    if (end_seq != checkpoint_seq) return false;
+    ReplFrame end_frame;
+    if (!RecvReplFrame(fd, &end_frame, replica_cancel, 15000)) return false;
+    if (end_frame.type != FrameType::kFullSyncEnd || end_frame.u64_value != checkpoint_seq) {
+      return false;
+    }
 
-    storage::StorageStatus ss =
-        storage.SwapFromCheckpoint(staging_dir, master_id, checkpoint_seq, master_max_version);
+    storage::StorageStatus ss = staging.CommitSwap(master_id, checkpoint_seq, master_max_version);
     if (!ss.ok()) return false;
-    stage_cleanup.active = false;
 
     {
       std::lock_guard<std::mutex> lk(replica_mu);
@@ -513,36 +419,21 @@ struct ReplicationManager::Impl {
         continue;
       }
 
-      std::string active_master_id;
-      if (reply.rfind("+FULLRESYNC ", 0) == 0) {
-        auto parts = SplitSpaces(reply.substr(12));
-        if (parts.size() != 4) {
-          WaitBackoff(&backoff_ms);
-          continue;
-        }
-        active_master_id = parts[0];
-        uint64_t ckpt_seq = 0;
-        uint64_t max_ver = 0;
-        uint64_t raw_file_count = 0;
-        if (!storage::ParseStrictUint64(parts[1], &ckpt_seq) ||
-            !storage::ParseStrictUint64(parts[2], &max_ver) ||
-            !storage::ParseStrictUint64(parts[3], &raw_file_count)) {
-          WaitBackoff(&backoff_ms);
-          continue;
-        }
-        const auto file_count = static_cast<size_t>(raw_file_count);
+      PsyncReply parsed_reply;
+      if (!ParsePsyncReply(reply, &parsed_reply)) {
+        WaitBackoff(&backoff_ms);
+        continue;
+      }
+      const std::string active_master_id = std::move(parsed_reply.master_repl_id);
+      if (parsed_reply.kind == PsyncReply::Kind::kFullResync) {
         link_state.store(static_cast<uint8_t>(SlaveLinkState::kSync), std::memory_order_release);
         sync_in_progress.store(true, std::memory_order_release);
-        if (!ReceiveFullSync(fd, active_master_id, ckpt_seq, max_ver, file_count)) {
+        if (!ReceiveFullSync(fd, active_master_id, parsed_reply.checkpoint_seq,
+                             parsed_reply.master_max_version, parsed_reply.file_count)) {
           WaitBackoff(&backoff_ms);
           continue;
         }
-      } else if (reply.rfind("+CONTINUE ", 0) == 0) {
-        active_master_id = reply.substr(10);
-        if (active_master_id.empty()) {
-          WaitBackoff(&backoff_ms);
-          continue;
-        }
+      } else {
         {
           std::lock_guard<std::mutex> lk(replica_mu);
           connected_master_repl_id = active_master_id;
@@ -550,22 +441,18 @@ struct ReplicationManager::Impl {
         sync_in_progress.store(false, std::memory_order_release);
         link_state.store(static_cast<uint8_t>(SlaveLinkState::kConnected),
                          std::memory_order_release);
-      } else {
-        WaitBackoff(&backoff_ms);
-        continue;
       }
 
       backoff_ms = 100;
 
       while (!replica_cancel.load(std::memory_order_acquire) &&
              !stopping.load(std::memory_order_acquire)) {
-        uint8_t frame_type = 0;
-        if (!RecvExact(fd, &frame_type, 1, replica_cancel, 5000)) {
+        ReplFrame frame;
+        if (!RecvReplFrame(fd, &frame, replica_cancel, 5000)) {
           break;
         }
-        if (frame_type == static_cast<uint8_t>(FrameType::kWalOp)) {
-          WalOpFrame wf;
-          if (!RecvWalOpFrameBody(fd, &wf, replica_cancel)) break;
+        if (frame.type == FrameType::kWalOp) {
+          const WalOpFrame& wf = frame.wal_op;
           storage::WalOp op;
           if (!storage::DecodeWalOp(wf.payload, &op)) break;
 
@@ -583,16 +470,12 @@ struct ReplicationManager::Impl {
                             replica_cancel)) {
             break;
           }
-        } else if (frame_type == static_cast<uint8_t>(FrameType::kHeartbeat)) {
-          uint64_t master_latest = 0;
-          if (!RecvU64FrameBody(fd, &master_latest, replica_cancel)) break;
+        } else if (frame.type == FrameType::kHeartbeat) {
           if (!SendU64Frame(fd, FrameType::kAck, slave_repl_offset.load(std::memory_order_acquire),
                             replica_cancel)) {
             break;
           }
-        } else if (frame_type == static_cast<uint8_t>(FrameType::kResyncRequired)) {
-          std::string msg;
-          (void)RecvResyncRequiredBody(fd, &msg, replica_cancel);
+        } else if (frame.type == FrameType::kResyncRequired) {
           force_full_sync = true;
           break;
         } else {
@@ -810,59 +693,38 @@ std::string ReplicationManager::FormatInfoReplication() const {
   return oss.str();
 }
 
-void ReplicationManager::FormatRoleReply(std::string* out_resp) const {
-  if (!out_resp) return;
+RoleInfo ReplicationManager::GetRoleInfo() const {
+  RoleInfo info;
   if (!impl_->is_replica.load(std::memory_order_acquire)) {
-    struct SlaveSnapshot {
-      std::string ip;
-      uint16_t port{0};
-      uint64_t offset{0};
-    };
-    std::vector<SlaveSnapshot> slaves;
+    info.is_replica = false;
     {
       std::lock_guard<std::mutex> lk(impl_->sessions_mu);
       for (const auto& s : impl_->sessions) {
         if (s->finished.load(std::memory_order_acquire)) continue;
-        slaves.push_back(
+        info.replicas.push_back(
             {s->peer_ip, s->slave_port, s->ack_offset.load(std::memory_order_acquire)});
       }
     }
-    protocol::RespEncoder::AppendArrayHeader(out_resp, 3);
-    protocol::RespEncoder::AppendBulkString(out_resp, "master");
-    protocol::RespEncoder::AppendInteger(
-        out_resp, static_cast<int64_t>(impl_->storage.LatestSequenceNumber()));
-    protocol::RespEncoder::AppendArrayHeader(out_resp, slaves.size());
-    for (const auto& s : slaves) {
-      protocol::RespEncoder::AppendArrayHeader(out_resp, 3);
-      protocol::RespEncoder::AppendBulkString(out_resp, s.ip);
-      protocol::RespEncoder::AppendBulkString(out_resp, std::to_string(s.port));
-      protocol::RespEncoder::AppendBulkString(out_resp, std::to_string(s.offset));
-    }
-    return;
+    info.master_repl_offset = impl_->storage.LatestSequenceNumber();
+    return info;
   }
 
-  std::string m_host;
-  uint16_t m_port = 0;
+  info.is_replica = true;
   {
     std::lock_guard<std::mutex> lk(impl_->replica_mu);
-    m_host = impl_->master_host;
-    m_port = impl_->master_port;
+    info.master_host = impl_->master_host;
+    info.master_port = impl_->master_port;
   }
   const auto st = static_cast<SlaveLinkState>(impl_->link_state.load(std::memory_order_acquire));
-  const char* state_str = "connect";
   if (st == SlaveLinkState::kSync) {
-    state_str = "sync";
+    info.link_state = "sync";
   } else if (st == SlaveLinkState::kConnected) {
-    state_str = "connected";
+    info.link_state = "connected";
+  } else {
+    info.link_state = "connect";
   }
-
-  protocol::RespEncoder::AppendArrayHeader(out_resp, 5);
-  protocol::RespEncoder::AppendBulkString(out_resp, "slave");
-  protocol::RespEncoder::AppendBulkString(out_resp, m_host);
-  protocol::RespEncoder::AppendInteger(out_resp, static_cast<int64_t>(m_port));
-  protocol::RespEncoder::AppendBulkString(out_resp, state_str);
-  protocol::RespEncoder::AppendInteger(
-      out_resp, static_cast<int64_t>(impl_->slave_repl_offset.load(std::memory_order_acquire)));
+  info.slave_repl_offset = impl_->slave_repl_offset.load(std::memory_order_acquire);
+  return info;
 }
 
 }  // namespace kvstore::replication

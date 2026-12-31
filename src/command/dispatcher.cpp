@@ -6,8 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "storage/encoding.h"
@@ -30,6 +33,80 @@ using storage::SetOptions;
 using storage::StatusCode;
 using storage::StorageEngine;
 using storage::StorageStatus;
+
+enum class RouteKind : uint8_t {
+  kError = 0,
+  kLocal = 1,
+  kSingleKey = 2,
+  kMultiKey = 3,
+  kAdmin = 4,
+  kPsync = 5,
+};
+
+enum class CommandOp : uint8_t {
+  kUnknown = 0,
+  kPing,
+  kInfo,
+  kRole,
+  kReplicaOf,
+  kPsync,
+  kDel,
+  kExists,
+  kMGet,
+  kType,
+  kExpire,
+  kTtl,
+  kGet,
+  kSet,
+  kIncrBy,
+  kHSet,
+  kHGet,
+  kHDel,
+  kHGetAll,
+  kLPush,
+  kRPush,
+  kLPop,
+  kLRange,
+  kSAdd,
+  kSRem,
+  kSIsMember,
+  kSMembers,
+  kZAdd,
+  kZRem,
+  kZScore,
+  kZRange,
+};
+
+struct CommandRoute {
+  RouteKind kind{RouteKind::kError};
+  CommandOp op{CommandOp::kUnknown};
+  bool is_write{false};
+  std::string error_resp;
+};
+
+struct ReplicaOfTarget {
+  bool promote_to_master{false};
+  std::string host;
+  uint16_t port{0};
+};
+
+struct ShardBatchItem {
+  const protocol::CommandArgs* cmd{nullptr};
+  CommandOp op{CommandOp::kUnknown};
+  std::string* out_resp{nullptr};
+};
+
+struct MultiKeyShardInput {
+  std::vector<size_t> arg_indices;  // 0-based index among the command's key arguments.
+  std::vector<std::string_view> keys;
+};
+
+struct MultiKeyShardOutput {
+  std::vector<size_t> arg_indices;
+  std::vector<std::optional<std::string>> values;  // Populated for kMGet.
+  int64_t count{0};                                // Populated for kDel / kExists.
+  std::string error_resp;                          // Non-empty on storage I/O error.
+};
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) return false;
@@ -153,6 +230,37 @@ void AppendStorageError(std::string* out, const StorageStatus& s) {
   }
 }
 
+void AppendReadOnlyError(std::string* out) {
+  AppendError(out, "READONLY You can't write against a read only replica.");
+}
+
+void AppendOkOrError(std::string* out, const StorageStatus& s) {
+  if (!s.ok()) {
+    AppendStorageError(out, s);
+  } else {
+    AppendSimpleString(out, "OK");
+  }
+}
+
+void AppendIntOrError(std::string* out, const StorageStatus& s, int64_t val) {
+  if (!s.ok()) {
+    AppendStorageError(out, s);
+  } else {
+    AppendInteger(out, val);
+  }
+}
+
+void AppendOptionalBulkOrError(std::string* out, const StorageStatus& s,
+                               const std::optional<std::string>& val) {
+  if (!s.ok()) {
+    AppendStorageError(out, s);
+  } else if (!val.has_value()) {
+    AppendNullBulk(out);
+  } else {
+    AppendBulkString(out, *val);
+  }
+}
+
 std::string SanitizeRespInline(std::string_view s) {
   std::string out;
   out.reserve(s.size());
@@ -205,9 +313,7 @@ bool ParseSetOptions(const protocol::CommandArgs& cmd, SetOptions* opts, std::st
   return true;
 }
 
-}  // namespace
-
-CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
+CommandRoute ClassifyCommand(const protocol::CommandArgs& cmd) {
   CommandRoute route;
   if (cmd.args.empty()) {
     route.kind = RouteKind::kError;
@@ -318,8 +424,7 @@ CommandRoute CommandDispatcher::Classify(const protocol::CommandArgs& cmd) {
   return route;
 }
 
-void CommandDispatcher::ExecuteLocal(const protocol::CommandArgs& cmd, std::string* out_resp) {
-  if (!out_resp) return;
+void ExecuteLocal(const protocol::CommandArgs& cmd, std::string* out_resp) {
   if (cmd.args.size() == 1) {
     AppendSimpleString(out_resp, "PONG");
   } else {
@@ -327,13 +432,13 @@ void CommandDispatcher::ExecuteLocal(const protocol::CommandArgs& cmd, std::stri
   }
 }
 
-bool CommandDispatcher::WantsInfoReplication(const protocol::CommandArgs& cmd) {
+bool WantsInfoReplication(const protocol::CommandArgs& cmd) {
   return cmd.args.size() == 1 || EqualsIgnoreCase(cmd.args[1], "replication") ||
          EqualsIgnoreCase(cmd.args[1], "all") || EqualsIgnoreCase(cmd.args[1], "default");
 }
 
-bool CommandDispatcher::ParseReplicaOfArgs(const protocol::CommandArgs& cmd, ReplicaOfTarget* out,
-                                           std::string* error_resp) {
+bool ParseReplicaOfArgs(const protocol::CommandArgs& cmd, ReplicaOfTarget* out,
+                        std::string* error_resp) {
   if (!out || cmd.args.size() != 3) {
     if (error_resp) AppendError(error_resp, "ERR wrong number of arguments");
     return false;
@@ -353,8 +458,7 @@ bool CommandDispatcher::ParseReplicaOfArgs(const protocol::CommandArgs& cmd, Rep
   return true;
 }
 
-bool CommandDispatcher::ParsePsyncArgs(const protocol::CommandArgs& cmd, PsyncArgs* out,
-                                       std::string* error_resp) {
+bool ParsePsyncArgs(const protocol::CommandArgs& cmd, PsyncHandoff* out, std::string* error_resp) {
   if (!out || (cmd.args.size() != 3 && cmd.args.size() != 4)) {
     if (error_resp) AppendError(error_resp, "ERR invalid PSYNC arguments");
     return false;
@@ -373,35 +477,78 @@ bool CommandDispatcher::ParsePsyncArgs(const protocol::CommandArgs& cmd, PsyncAr
   return true;
 }
 
-void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol::CommandArgs& cmd,
-                                         CommandOp op, std::string* out_resp) {
+void AppendRoleReply(const RoleSnapshot& snap, std::string* out_resp) {
+  if (!snap.is_replica) {
+    AppendArrayHeader(out_resp, 3);
+    AppendBulkString(out_resp, "master");
+    AppendInteger(out_resp, static_cast<int64_t>(snap.master_repl_offset));
+    AppendArrayHeader(out_resp, snap.replicas.size());
+    for (const auto& peer : snap.replicas) {
+      AppendArrayHeader(out_resp, 3);
+      AppendBulkString(out_resp, peer.ip);
+      AppendBulkString(out_resp, std::to_string(peer.port));
+      AppendBulkString(out_resp, std::to_string(peer.offset));
+    }
+    return;
+  }
+
+  AppendArrayHeader(out_resp, 5);
+  AppendBulkString(out_resp, "slave");
+  AppendBulkString(out_resp, snap.master_host);
+  AppendInteger(out_resp, static_cast<int64_t>(snap.master_port));
+  AppendBulkString(out_resp, snap.link_state.empty() ? "connect" : snap.link_state);
+  AppendInteger(out_resp, static_cast<int64_t>(snap.slave_repl_offset));
+}
+
+void ExecuteAdminCommand(ReplicationControl* replication, const protocol::CommandArgs& cmd,
+                         CommandOp op, std::string* out_resp) {
+  if (!replication) {
+    AppendError(out_resp, "ERR replication is not enabled");
+    return;
+  }
+  switch (op) {
+    case CommandOp::kInfo:
+      if (WantsInfoReplication(cmd)) {
+        AppendBulkString(out_resp, replication->FormatInfoReplication());
+      } else {
+        AppendBulkString(out_resp, "");
+      }
+      return;
+    case CommandOp::kRole:
+      AppendRoleReply(replication->GetRoleSnapshot(), out_resp);
+      return;
+    case CommandOp::kReplicaOf: {
+      // TODO(replication): Offload ReplicaOf / PromoteToMaster onto a dedicated control thread
+      // if hot topology switching must not stall sibling connections sharing this IoWorker
+      // (currently joins FeedSession / replica threads and calls ResetReplId synchronously).
+      ReplicaOfTarget target;
+      if (!ParseReplicaOfArgs(cmd, &target, out_resp)) return;
+      StorageStatus s = target.promote_to_master ? replication->PromoteToMaster()
+                                                 : replication->ReplicaOf(target.host, target.port);
+      AppendOkOrError(out_resp, s);
+      return;
+    }
+    default:
+      AppendError(out_resp, "ERR unsupported admin command");
+      return;
+  }
+}
+
+void ExecuteSingleKey(StorageEngine& storage, const protocol::CommandArgs& cmd, CommandOp op,
+                      std::string* out_resp) {
   if (!out_resp || cmd.args.size() < 2) return;
   const std::string_view key = cmd.args[1];
 
   switch (op) {
     case CommandOp::kGet: {
       std::optional<std::string> value;
-      StorageStatus s = storage.Get(key, &value);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      if (!value.has_value()) {
-        AppendNullBulk(out_resp);
-      } else {
-        AppendBulkString(out_resp, *value);
-      }
+      AppendOptionalBulkOrError(out_resp, storage.Get(key, &value), value);
       return;
     }
     case CommandOp::kSet: {
       SetOptions opts;
       if (!ParseSetOptions(cmd, &opts, out_resp)) return;
-      StorageStatus s = storage.Set(key, cmd.args[2], opts);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendSimpleString(out_resp, "OK");
+      AppendOkOrError(out_resp, storage.Set(key, cmd.args[2], opts));
       return;
     }
     case CommandOp::kHSet: {
@@ -418,25 +565,12 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
         }
         s = storage.HSet(key, fields.data(), fields.size(), &added);
       }
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, added);
+      AppendIntOrError(out_resp, s, added);
       return;
     }
     case CommandOp::kHGet: {
       std::optional<std::string> value;
-      StorageStatus s = storage.HGet(key, cmd.args[2], &value);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      if (!value.has_value()) {
-        AppendNullBulk(out_resp);
-      } else {
-        AppendBulkString(out_resp, *value);
-      }
+      AppendOptionalBulkOrError(out_resp, storage.HGet(key, cmd.args[2], &value), value);
       return;
     }
     case CommandOp::kSAdd: {
@@ -453,21 +587,13 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
         }
         s = storage.SAdd(key, members.data(), members.size(), &added);
       }
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, added);
+      AppendIntOrError(out_resp, s, added);
       return;
     }
     case CommandOp::kSIsMember: {
       bool is_member = false;
       StorageStatus s = storage.SIsMember(key, cmd.args[2], &is_member);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, is_member ? 1 : 0);
+      AppendIntOrError(out_resp, s, is_member ? 1 : 0);
       return;
     }
     case CommandOp::kType: {
@@ -488,21 +614,13 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       }
       bool updated = false;
       StorageStatus s = storage.Expire(key, seconds, &updated);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, updated ? 1 : 0);
+      AppendIntOrError(out_resp, s, updated ? 1 : 0);
       return;
     }
     case CommandOp::kTtl: {
       int64_t ttl = -2;
       StorageStatus s = storage.Ttl(key, &ttl);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, ttl);
+      AppendIntOrError(out_resp, s, ttl);
       return;
     }
     case CommandOp::kIncrBy: {
@@ -513,22 +631,13 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       }
       int64_t new_val = 0;
       StorageStatus s = storage.IncrBy(key, delta, &new_val);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, new_val);
+      AppendIntOrError(out_resp, s, new_val);
       return;
     }
     case CommandOp::kHDel: {
       std::vector<std::string> fields(cmd.args.begin() + 2, cmd.args.end());
       int64_t removed = 0;
-      StorageStatus s = storage.HDel(key, fields, &removed);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, removed);
+      AppendIntOrError(out_resp, storage.HDel(key, fields, &removed), removed);
       return;
     }
     case CommandOp::kHGetAll: {
@@ -556,25 +665,12 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
       int64_t new_len = 0;
       StorageStatus s = (op == CommandOp::kLPush) ? storage.LPush(key, elems, &new_len)
                                                   : storage.RPush(key, elems, &new_len);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, new_len);
+      AppendIntOrError(out_resp, s, new_len);
       return;
     }
     case CommandOp::kLPop: {
       std::optional<std::string> value;
-      StorageStatus s = storage.LPop(key, &value);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      if (!value.has_value()) {
-        AppendNullBulk(out_resp);
-      } else {
-        AppendBulkString(out_resp, *value);
-      }
+      AppendOptionalBulkOrError(out_resp, storage.LPop(key, &value), value);
       return;
     }
     case CommandOp::kLRange: {
@@ -605,12 +701,7 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
     case CommandOp::kSRem: {
       std::vector<std::string> members(cmd.args.begin() + 2, cmd.args.end());
       int64_t removed = 0;
-      StorageStatus s = storage.SRem(key, members, &removed);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, removed);
+      AppendIntOrError(out_resp, storage.SRem(key, members, &removed), removed);
       return;
     }
     case CommandOp::kSMembers: {
@@ -643,23 +734,13 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
         members.push_back({sc, cmd.args[i + 1]});
       }
       int64_t added = 0;
-      StorageStatus s = storage.ZAdd(key, members, &added);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, added);
+      AppendIntOrError(out_resp, storage.ZAdd(key, members, &added), added);
       return;
     }
     case CommandOp::kZRem: {
       std::vector<std::string> members(cmd.args.begin() + 2, cmd.args.end());
       int64_t removed = 0;
-      StorageStatus s = storage.ZRem(key, members, &removed);
-      if (!s.ok()) {
-        AppendStorageError(out_resp, s);
-        return;
-      }
-      AppendInteger(out_resp, removed);
+      AppendIntOrError(out_resp, storage.ZRem(key, members, &removed), removed);
       return;
     }
     case CommandOp::kZScore: {
@@ -712,8 +793,7 @@ void CommandDispatcher::ExecuteSingleKey(StorageEngine& storage, const protocol:
   AppendError(out_resp, "ERR unknown command '" + SanitizeRespInline(cmd.args[0]) + "'");
 }
 
-void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
-                                                   const std::vector<ShardBatchItem>& items) {
+void ExecuteSingleKeyShardBatch(StorageEngine& storage, const std::vector<ShardBatchItem>& items) {
   const size_t n = items.size();
   if (n == 1) {
     if (items[0].cmd && items[0].out_resp) {
@@ -754,14 +834,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
       std::vector<StorageStatus> sts;
       storage.GetBatch(keys, &vals, &sts, /*nil_on_wrongtype=*/false);
       for (size_t k = 0; k < cnt; ++k) {
-        std::string* out = items[i + k].out_resp;
-        if (!sts[k].ok()) {
-          AppendStorageError(out, sts[k]);
-        } else if (!vals[k].has_value()) {
-          AppendNullBulk(out);
-        } else {
-          AppendBulkString(out, *vals[k]);
-        }
+        AppendOptionalBulkOrError(items[i + k].out_resp, sts[k], vals[k]);
       }
     } else if (op == CommandOp::kHGet) {
       std::vector<std::pair<std::string_view, std::string_view>> kfs;
@@ -773,14 +846,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
       std::vector<StorageStatus> sts;
       storage.HGetBatch(kfs, &vals, &sts);
       for (size_t k = 0; k < cnt; ++k) {
-        std::string* out = items[i + k].out_resp;
-        if (!sts[k].ok()) {
-          AppendStorageError(out, sts[k]);
-        } else if (!vals[k].has_value()) {
-          AppendNullBulk(out);
-        } else {
-          AppendBulkString(out, *vals[k]);
-        }
+        AppendOptionalBulkOrError(items[i + k].out_resp, sts[k], vals[k]);
       }
     } else if (op == CommandOp::kSIsMember) {
       std::vector<std::pair<std::string_view, std::string_view>> kms;
@@ -792,12 +858,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
       std::vector<StorageStatus> sts;
       storage.SIsMemberBatch(kms, &res, &sts);
       for (size_t k = 0; k < cnt; ++k) {
-        std::string* out = items[i + k].out_resp;
-        if (!sts[k].ok()) {
-          AppendStorageError(out, sts[k]);
-        } else {
-          AppendInteger(out, res[k] ? 1 : 0);
-        }
+        AppendIntOrError(items[i + k].out_resp, sts[k], res[k] ? 1 : 0);
       }
     } else if (op == CommandOp::kSet) {
       std::vector<storage::SetBatchItem> batch_items;
@@ -806,21 +867,15 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
       item_map.reserve(cnt);
       for (size_t k = 0; k < cnt; ++k) {
         const auto& cmd = *items[i + k].cmd;
-        std::string* out = items[i + k].out_resp;
         SetOptions opts;
-        if (!ParseSetOptions(cmd, &opts, out)) continue;
+        if (!ParseSetOptions(cmd, &opts, items[i + k].out_resp)) continue;
         batch_items.push_back(storage::SetBatchItem{cmd.args[1], cmd.args[2], opts});
         item_map.push_back(i + k);
       }
       std::vector<StorageStatus> sts;
       storage.SetBatch(batch_items, &sts);
       for (size_t k = 0; k < batch_items.size(); ++k) {
-        std::string* out = items[item_map[k]].out_resp;
-        if (!sts[k].ok()) {
-          AppendStorageError(out, sts[k]);
-        } else {
-          AppendSimpleString(out, "OK");
-        }
+        AppendOkOrError(items[item_map[k]].out_resp, sts[k]);
       }
     } else if (op == CommandOp::kHSet) {
       size_t total_fields = 0;
@@ -843,12 +898,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
       std::vector<StorageStatus> sts;
       storage.HSetBatch(batch_items, &added, &sts);
       for (size_t k = 0; k < cnt; ++k) {
-        std::string* out = items[i + k].out_resp;
-        if (!sts[k].ok()) {
-          AppendStorageError(out, sts[k]);
-        } else {
-          AppendInteger(out, added[k]);
-        }
+        AppendIntOrError(items[i + k].out_resp, sts[k], added[k]);
       }
     } else if (op == CommandOp::kSAdd) {
       size_t total_members = 0;
@@ -871,12 +921,7 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
       std::vector<StorageStatus> sts;
       storage.SAddBatch(batch_items, &added, &sts);
       for (size_t k = 0; k < cnt; ++k) {
-        std::string* out = items[i + k].out_resp;
-        if (!sts[k].ok()) {
-          AppendStorageError(out, sts[k]);
-        } else {
-          AppendInteger(out, added[k]);
-        }
+        AppendIntOrError(items[i + k].out_resp, sts[k], added[k]);
       }
     }
 
@@ -884,10 +929,8 @@ void CommandDispatcher::ExecuteSingleKeyShardBatch(StorageEngine& storage,
   }
 }
 
-void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, CommandOp op,
-                                             const MultiKeyShardInput& input,
-                                             MultiKeyShardOutput* out) {
-  if (!out) return;
+void ExecuteMultiKeyShard(StorageEngine& storage, CommandOp op, const MultiKeyShardInput& input,
+                          MultiKeyShardOutput* out) {
   out->arg_indices = input.arg_indices;
   out->values.clear();
   out->count = 0;
@@ -931,11 +974,12 @@ void CommandDispatcher::ExecuteMultiKeyShard(StorageEngine& storage, CommandOp o
   }
 }
 
-void CommandDispatcher::MergeMultiKeyResults(CommandOp op, size_t total_keys,
-                                             const std::vector<MultiKeyShardOutput>& shard_outputs,
-                                             std::string* out_resp) {
-  if (!out_resp) return;
-  for (const auto& so : shard_outputs) {
+void MergeMultiKeyResults(CommandOp op, size_t total_keys, const size_t* active_shards,
+                          size_t active_count,
+                          const std::vector<MultiKeyShardOutput>& shard_outputs,
+                          std::string* out_resp) {
+  for (size_t i = 0; i < active_count; ++i) {
+    const auto& so = shard_outputs[active_shards[i]];
     if (!so.error_resp.empty()) {
       out_resp->append(so.error_resp);
       return;
@@ -944,7 +988,8 @@ void CommandDispatcher::MergeMultiKeyResults(CommandOp op, size_t total_keys,
 
   if (op == CommandOp::kMGet) {
     std::vector<const std::optional<std::string>*> ordered(total_keys, nullptr);
-    for (const auto& so : shard_outputs) {
+    for (size_t a = 0; a < active_count; ++a) {
+      const auto& so = shard_outputs[active_shards[a]];
       for (size_t i = 0; i < so.arg_indices.size(); ++i) {
         if (so.arg_indices[i] < total_keys) {
           ordered[so.arg_indices[i]] = &so.values[i];
@@ -968,10 +1013,260 @@ void CommandDispatcher::MergeMultiKeyResults(CommandOp op, size_t total_keys,
   }
 
   int64_t total = 0;
-  for (const auto& so : shard_outputs) {
-    total += so.count;
+  for (size_t a = 0; a < active_count; ++a) {
+    total += shard_outputs[active_shards[a]].count;
   }
   AppendInteger(out_resp, total);
+}
+
+}  // namespace
+
+struct CommandPipeline::Impl {
+  StorageEngine& storage;
+  ReplicationControl* replication{nullptr};
+  size_t shard_count{1};
+
+  // Per-connection reusable buffers (zero per-batch reallocation on warm connections).
+  std::vector<protocol::CommandArgs> batch_cmds;
+  std::vector<CommandRoute> batch_routes;
+  std::vector<std::string> batch_replies;
+  std::vector<std::vector<ShardBatchItem>> shard_buckets;
+  std::vector<MultiKeyShardInput> multi_inputs;
+  std::vector<MultiKeyShardOutput> multi_outputs;
+  std::vector<size_t> active_shards;
+  std::vector<uint8_t> executed_flags;
+
+  Impl(StorageEngine& st, size_t sc, ReplicationControl* repl)
+      : storage(st),
+        replication(repl),
+        shard_count(sc > 0 ? sc : 1),
+        shard_buckets(shard_count),
+        multi_inputs(shard_count),
+        multi_outputs(shard_count),
+        executed_flags(shard_count, 0) {
+    active_shards.reserve(shard_count);
+  }
+
+  void EnsureShardCapacity(size_t sc) {
+    const size_t target = sc > 0 ? sc : 1;
+    if (target == shard_count) return;
+    shard_count = target;
+    shard_buckets.resize(shard_count);
+    multi_inputs.resize(shard_count);
+    multi_outputs.resize(shard_count);
+    executed_flags.resize(shard_count, 0);
+    active_shards.reserve(shard_count);
+  }
+
+  static void RunSingleKeyShardThunk(void* raw_ctx, size_t shard_id) {
+    auto* self = static_cast<Impl*>(raw_ctx);
+    ExecuteSingleKeyShardBatch(self->storage, self->shard_buckets[shard_id]);
+  }
+
+  struct MultiKeyRunCtx {
+    Impl* self{nullptr};
+    CommandOp op{CommandOp::kUnknown};
+  };
+
+  static void RunMultiKeyShardThunk(void* raw_ctx, size_t shard_id) {
+    auto* ctx = static_cast<MultiKeyRunCtx*>(raw_ctx);
+    ExecuteMultiKeyShard(ctx->self->storage, ctx->op, ctx->self->multi_inputs[shard_id],
+                         &ctx->self->multi_outputs[shard_id]);
+  }
+
+  void ExecuteMultiKeyCommand(const protocol::CommandArgs& cmd, const CommandRoute& route,
+                              ShardRunner& runner, std::string* out_buf) {
+    if (replication && replication->IsReplica() && route.is_write) {
+      AppendReadOnlyError(out_buf);
+      return;
+    }
+
+    active_shards.clear();
+    for (size_t s = 0; s < shard_count; ++s) {
+      multi_inputs[s].arg_indices.clear();
+      multi_inputs[s].keys.clear();
+    }
+
+    for (size_t i = 1; i < cmd.args.size(); ++i) {
+      const size_t shard = runner.ShardForKey(cmd.args[i]);
+      if (multi_inputs[shard].keys.empty()) {
+        active_shards.push_back(shard);
+      }
+      multi_inputs[shard].arg_indices.push_back(i - 1);
+      multi_inputs[shard].keys.push_back(cmd.args[i]);
+    }
+
+    const size_t active_count = active_shards.size();
+    MultiKeyRunCtx ctx{this, route.op};
+    runner.RunShards(active_shards.data(), active_count, &RunMultiKeyShardThunk, &ctx,
+                     executed_flags.data());
+
+    for (size_t i = 0; i < active_count; ++i) {
+      if (executed_flags[i] == 0) {
+        auto& out = multi_outputs[active_shards[i]];
+        out.error_resp.clear();
+        AppendError(&out.error_resp, "ERR server is shutting down");
+      }
+    }
+
+    MergeMultiKeyResults(route.op, cmd.args.size() - 1, active_shards.data(), active_count,
+                         multi_outputs, out_buf);
+  }
+
+  void ExecuteSingleKeyWindow(size_t start, size_t end, ShardRunner& runner, std::string* out_buf) {
+    active_shards.clear();
+    for (size_t s = 0; s < shard_count; ++s) {
+      shard_buckets[s].clear();
+    }
+
+    const bool is_replica = replication != nullptr && replication->IsReplica();
+
+    for (size_t k = start; k < end; ++k) {
+      batch_replies[k].clear();
+      const auto& route = batch_routes[k];
+      if (route.kind == RouteKind::kError) {
+        batch_replies[k].append(route.error_resp);
+        continue;
+      }
+      if (route.kind == RouteKind::kLocal) {
+        ExecuteLocal(batch_cmds[k], &batch_replies[k]);
+        continue;
+      }
+      if (is_replica && route.is_write) {
+        AppendReadOnlyError(&batch_replies[k]);
+        continue;
+      }
+      const size_t shard = runner.ShardForKey(batch_cmds[k].args[1]);
+      if (shard_buckets[shard].empty()) {
+        active_shards.push_back(shard);
+      }
+      shard_buckets[shard].push_back(ShardBatchItem{&batch_cmds[k], route.op, &batch_replies[k]});
+    }
+
+    const size_t active_count = active_shards.size();
+    if (active_count > 0) {
+      runner.RunShards(active_shards.data(), active_count, &RunSingleKeyShardThunk, this,
+                       executed_flags.data());
+      for (size_t i = 0; i < active_count; ++i) {
+        if (executed_flags[i] == 0) {
+          for (const auto& item : shard_buckets[active_shards[i]]) {
+            AppendError(item.out_resp, "ERR server is shutting down");
+          }
+        }
+      }
+    }
+
+    size_t total_bytes = 0;
+    for (size_t k = start; k < end; ++k) {
+      total_bytes += batch_replies[k].size();
+    }
+    if (out_buf->size() + total_bytes > out_buf->capacity()) {
+      const size_t grown = out_buf->capacity() * 2;
+      const size_t needed = out_buf->size() + total_bytes;
+      out_buf->reserve(needed > grown ? needed : grown);
+    }
+    for (size_t k = start; k < end; ++k) {
+      out_buf->append(batch_replies[k]);
+    }
+  }
+
+  PipelineResult ExecuteClassified(size_t batch_len, const std::string& parse_err_resp,
+                                   ShardRunner& runner, PipelineResult result,
+                                   std::string* out_buf) {
+    EnsureShardCapacity(runner.ShardCount());
+
+    size_t idx = 0;
+    while (idx < batch_len) {
+      const auto kind = batch_routes[idx].kind;
+      if (kind == RouteKind::kPsync) {
+        if (!replication) {
+          AppendError(out_buf, "ERR replication is not enabled");
+          ++idx;
+          continue;
+        }
+        PsyncHandoff handoff;
+        if (!ParsePsyncArgs(batch_cmds[idx], &handoff, out_buf)) {
+          ++idx;
+          continue;
+        }
+        result.has_psync = true;
+        result.psync = std::move(handoff);
+        return result;
+      }
+      if (kind == RouteKind::kAdmin) {
+        ExecuteAdminCommand(replication, batch_cmds[idx], batch_routes[idx].op, out_buf);
+        ++idx;
+        if (runner.IsStopping()) break;
+        continue;
+      }
+      if (kind == RouteKind::kMultiKey) {
+        ExecuteMultiKeyCommand(batch_cmds[idx], batch_routes[idx], runner, out_buf);
+        ++idx;
+        if (runner.IsStopping()) break;
+        continue;
+      }
+
+      size_t win_end = idx + 1;
+      while (win_end < batch_len) {
+        const auto wk = batch_routes[win_end].kind;
+        if (wk != RouteKind::kSingleKey && wk != RouteKind::kLocal && wk != RouteKind::kError) {
+          break;
+        }
+        ++win_end;
+      }
+      ExecuteSingleKeyWindow(idx, win_end, runner, out_buf);
+      idx = win_end;
+      if (runner.IsStopping()) break;
+    }
+
+    if (!parse_err_resp.empty() && idx == batch_len) {
+      out_buf->append(parse_err_resp);
+    }
+    return result;
+  }
+};
+
+CommandPipeline::CommandPipeline(StorageEngine& storage, size_t shard_count,
+                                 ReplicationControl* replication)
+    : impl_(std::make_unique<Impl>(storage, shard_count, replication)) {}
+
+CommandPipeline::~CommandPipeline() = default;
+
+PipelineResult CommandPipeline::Process(protocol::RespParser& parser, ShardRunner& runner,
+                                        std::string* out_buf) {
+  PipelineResult result;
+  if (!out_buf) return result;
+
+  size_t batch_len = 0;
+  std::string parse_err_resp;
+
+  while (batch_len < kMaxPipelineBatch) {
+    if (batch_len == impl_->batch_cmds.size()) {
+      impl_->batch_cmds.emplace_back();
+      impl_->batch_routes.emplace_back();
+      impl_->batch_replies.emplace_back();
+    }
+    std::string err_msg;
+    const auto st = parser.TryPop(&impl_->batch_cmds[batch_len], &err_msg);
+    if (st == protocol::ParseStatus::kIncomplete) {
+      result.hit_incomplete = true;
+      break;
+    }
+    if (st == protocol::ParseStatus::kProtocolError) {
+      AppendError(&parse_err_resp, "ERR " + err_msg);
+      result.protocol_error = true;
+      break;
+    }
+    impl_->batch_routes[batch_len] = ClassifyCommand(impl_->batch_cmds[batch_len]);
+    const bool is_psync = (impl_->batch_routes[batch_len].kind == RouteKind::kPsync);
+    ++batch_len;
+    if (is_psync) break;
+  }
+
+  if (batch_len == 0 && parse_err_resp.empty()) {
+    return result;
+  }
+  return impl_->ExecuteClassified(batch_len, parse_err_resp, runner, std::move(result), out_buf);
 }
 
 }  // namespace kvstore::command

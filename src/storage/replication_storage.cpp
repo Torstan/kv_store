@@ -87,18 +87,12 @@ class WalOpExtractorHandler final : public rocksdb::WriteBatch::Handler {
     uint64_t compact_ts_ms = 0;
     if (DecodeCompactSetLogData(blob_sv, &compact_ts_ms)) {
       if (has_meta_put_ && cur_seq_ == op_start_seq_ + 1 && last_meta_put_seq_ == op_start_seq_) {
-        uint64_t expire_at_ms = 0;
-        std::string_view payload;
-        if (DecodeStringValue(std::string_view(last_meta_val_.data(), last_meta_val_.size()),
-                              &expire_at_ms, &payload)) {
-          WalEntry entry;
+        WalEntry entry;
+        if (DecodeCompactSetWalOp(
+                blob_sv, std::string_view(last_meta_key_.data(), last_meta_key_.size()),
+                std::string_view(last_meta_val_.data(), last_meta_val_.size()), &entry.op)) {
           entry.seq_start = op_start_seq_;
           entry.seq_end = op_start_seq_;
-          entry.op.type = WalOpType::kSet;
-          entry.op.write_ts_ms = compact_ts_ms;
-          entry.op.key.assign(last_meta_key_.data(), last_meta_key_.size());
-          entry.op.value.assign(payload.data(), payload.size());
-          entry.op.expire_at_ms = expire_at_ms;
           entries_.push_back(std::move(entry));
           op_start_seq_ = cur_seq_;
           has_meta_put_ = false;
@@ -463,15 +457,92 @@ StorageStatus StorageEngine::ApplyReplicatedOp(const WalOp& op, std::string_view
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::CreateCheckpoint(const std::string& checkpoint_dir,
-                                              CheckpointInfo* out) const {
-  if (!out || checkpoint_dir.empty()) {
-    return StorageStatus::InvalidArgument("invalid CreateCheckpoint arguments");
+CheckpointSnapshot::~CheckpointSnapshot() noexcept { Reset(); }
+
+CheckpointSnapshot::CheckpointSnapshot(CheckpointSnapshot&& other) noexcept
+    : dir_(std::move(other.dir_)), info_(std::move(other.info_)) {
+  other.dir_.clear();
+  other.info_ = CheckpointInfo{};
+}
+
+CheckpointSnapshot& CheckpointSnapshot::operator=(CheckpointSnapshot&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    dir_ = std::move(other.dir_);
+    info_ = std::move(other.info_);
+    other.dir_.clear();
+    other.info_ = CheckpointInfo{};
   }
-  *out = CheckpointInfo{};
+  return *this;
+}
+
+namespace {
+
+void RemoveDirBestEffort(std::string* dir) noexcept {
+  if (!dir || dir->empty()) return;
+  std::filesystem::path p(std::move(*dir));
+  dir->clear();
+  std::error_code ec;
+  std::filesystem::remove_all(p, ec);
+}
+
+}  // namespace
+
+void CheckpointSnapshot::Reset() noexcept {
+  RemoveDirBestEffort(&dir_);
+  info_ = CheckpointInfo{};
+}
+
+CheckpointStaging::~CheckpointStaging() noexcept { Reset(); }
+
+CheckpointStaging::CheckpointStaging(CheckpointStaging&& other) noexcept
+    : owner_(other.owner_), dir_(std::move(other.dir_)) {
+  other.owner_ = nullptr;
+  other.dir_.clear();
+}
+
+CheckpointStaging& CheckpointStaging::operator=(CheckpointStaging&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    owner_ = other.owner_;
+    dir_ = std::move(other.dir_);
+    other.owner_ = nullptr;
+    other.dir_.clear();
+  }
+  return *this;
+}
+
+void CheckpointStaging::Reset() noexcept {
+  RemoveDirBestEffort(&dir_);
+  owner_ = nullptr;
+}
+
+StorageStatus CheckpointStaging::CommitSwap(std::string_view master_repl_id, uint64_t expected_seq,
+                                            uint64_t master_max_version) {
+  if (!Valid()) {
+    return StorageStatus::InvalidArgument("invalid CheckpointStaging handle");
+  }
+  StorageStatus s = owner_->SwapFromStaging(dir_, master_repl_id, expected_seq, master_max_version);
+  if (s.ok()) {
+    // Staging directory has been atomically promoted to the live DB path; disarm cleanup.
+    dir_.clear();
+    owner_ = nullptr;
+  }
+  return s;
+}
+
+StorageStatus StorageEngine::CreateCheckpoint(CheckpointSnapshot* out) const {
+  if (!out) {
+    return StorageStatus::InvalidArgument("invalid CreateCheckpoint output");
+  }
+  out->Reset();
 
   auto lk = impl_->db_mu.LockShared();
   if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
+
+  const uint64_t id = impl_->next_transient_id.fetch_add(1, std::memory_order_relaxed);
+  const std::string checkpoint_dir =
+      impl_->options.db_path + ".checkpoints/ckpt_" + std::to_string(id);
 
   std::error_code ec;
   std::filesystem::path ckpt_path(checkpoint_dir);
@@ -530,18 +601,43 @@ StorageStatus StorageEngine::CreateCheckpoint(const std::string& checkpoint_dir,
   // Floor max_version with master's current wall clock so a restarted master with no new compound
   // keys still gives a lagging replica a safe version floor.
   const uint64_t clock_floor = ((impl_->NowMs() * 1000ULL) << 11U) | 1ULL;
-  out->exact_seq = exact_seq;
-  out->max_version = std::max(impl_->version_gen.Current(), clock_floor);
-  out->files = std::move(files);
+  CheckpointInfo info;
+  info.exact_seq = exact_seq;
+  info.max_version = std::max(impl_->version_gen.Current(), clock_floor);
+  info.files = std::move(files);
+  *out = CheckpointSnapshot(checkpoint_dir, std::move(info));
   return StorageStatus::Ok();
 }
 
-StorageStatus StorageEngine::SwapFromCheckpoint(const std::string& staging_dir,
-                                                std::string_view master_repl_id,
-                                                uint64_t expected_seq,
-                                                uint64_t master_max_version) {
+StorageStatus StorageEngine::BeginCheckpointStaging(CheckpointStaging* out) {
+  if (!out) {
+    return StorageStatus::InvalidArgument("invalid BeginCheckpointStaging output");
+  }
+  out->Reset();
+
+  auto lk = impl_->db_mu.LockShared();
+  if (!impl_->db) return StorageStatus::IoError("storage engine is closed");
+
+  const uint64_t id = impl_->next_transient_id.fetch_add(1, std::memory_order_relaxed);
+  const std::string staging_dir = impl_->options.db_path + ".staging_" + std::to_string(id);
+
+  std::error_code ec;
+  std::filesystem::remove_all(staging_dir, ec);
+  ec.clear();
+  std::filesystem::create_directories(staging_dir, ec);
+  if (ec) {
+    return StorageStatus::IoError("failed to create staging dir: " + ec.message());
+  }
+
+  *out = CheckpointStaging(this, staging_dir);
+  return StorageStatus::Ok();
+}
+
+StorageStatus StorageEngine::SwapFromStaging(const std::string& staging_dir,
+                                             std::string_view master_repl_id, uint64_t expected_seq,
+                                             uint64_t master_max_version) {
   if (staging_dir.empty() || master_repl_id.empty()) {
-    return StorageStatus::InvalidArgument("invalid SwapFromCheckpoint arguments");
+    return StorageStatus::InvalidArgument("invalid SwapFromStaging arguments");
   }
 
   // Validate staging directory BEFORE touching the live DB.

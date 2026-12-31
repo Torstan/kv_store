@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -224,6 +225,40 @@ bool DecodeWalOp(std::string_view bytes, WalOp* out) {
 
   // Must consume entire frame with no trailing garbage.
   if (!view.empty()) return false;
+  *out = std::move(parsed);
+  return true;
+}
+
+void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]) {
+  std::memcpy(out, kCompactSetLogMagic.data(), kCompactSetLogMagic.size());
+  out[4] = static_cast<char>(kCompactSetLogVersion);
+  for (size_t i = 0; i < 8; ++i) {
+    out[5 + i] = static_cast<char>((write_ts_ms >> ((7U - i) * 8U)) & 0xFFU);
+  }
+}
+
+bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms) {
+  if (!write_ts_ms || blob.size() != kCompactSetLogBytes) return false;
+  if (blob.substr(0, kCompactSetLogMagic.size()) != kCompactSetLogMagic) return false;
+  if (static_cast<uint8_t>(blob[4]) != kCompactSetLogVersion) return false;
+  return DecodeFixed64BE(blob.substr(5, 8), write_ts_ms);
+}
+
+bool DecodeCompactSetWalOp(std::string_view log_blob, std::string_view meta_key,
+                           std::string_view meta_val, WalOp* out) {
+  if (!out) return false;
+  uint64_t compact_ts_ms = 0;
+  if (!DecodeCompactSetLogData(log_blob, &compact_ts_ms)) return false;
+  uint64_t expire_at_ms = 0;
+  std::string_view payload;
+  if (!DecodeStringValue(meta_val, &expire_at_ms, &payload)) return false;
+
+  WalOp parsed;
+  parsed.type = WalOpType::kSet;
+  parsed.write_ts_ms = compact_ts_ms;
+  parsed.key.assign(meta_key.data(), meta_key.size());
+  parsed.value.assign(payload.data(), payload.size());
+  parsed.expire_at_ms = expire_at_ms;
   *out = std::move(parsed);
   return true;
 }

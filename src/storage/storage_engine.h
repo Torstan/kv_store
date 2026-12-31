@@ -73,6 +73,61 @@ struct CheckpointInfo {
   std::vector<CheckpointFile> files;
 };
 
+class StorageEngine;
+
+// Move-only RAII handle owning a temporary RocksDB checkpoint directory created under
+// StorageEngine's normalized db_path. May safely outlive StorageEngine; cleans up on destruction
+// or Reset().
+class CheckpointSnapshot {
+ public:
+  CheckpointSnapshot() = default;
+  ~CheckpointSnapshot() noexcept;
+  CheckpointSnapshot(const CheckpointSnapshot&) = delete;
+  CheckpointSnapshot& operator=(const CheckpointSnapshot&) = delete;
+  CheckpointSnapshot(CheckpointSnapshot&& other) noexcept;
+  CheckpointSnapshot& operator=(CheckpointSnapshot&& other) noexcept;
+
+  const std::string& Dir() const noexcept { return dir_; }
+  const CheckpointInfo& Info() const noexcept { return info_; }
+  bool Valid() const noexcept { return !dir_.empty(); }
+  void Reset() noexcept;
+
+ private:
+  friend class StorageEngine;
+  CheckpointSnapshot(std::string dir, CheckpointInfo info) noexcept
+      : dir_(std::move(dir)), info_(std::move(info)) {}
+
+  std::string dir_;
+  CheckpointInfo info_;
+};
+
+// Move-only RAII handle owning a temporary replica staging directory created under StorageEngine's
+// normalized db_path. Automatically removes uncommitted staging files on destruction or Reset().
+// Lifetime contract: owning StorageEngine must outlive CheckpointStaging.
+class CheckpointStaging {
+ public:
+  CheckpointStaging() = default;
+  ~CheckpointStaging() noexcept;
+  CheckpointStaging(const CheckpointStaging&) = delete;
+  CheckpointStaging& operator=(const CheckpointStaging&) = delete;
+  CheckpointStaging(CheckpointStaging&& other) noexcept;
+  CheckpointStaging& operator=(CheckpointStaging&& other) noexcept;
+
+  const std::string& Dir() const noexcept { return dir_; }
+  bool Valid() const noexcept { return owner_ != nullptr && !dir_.empty(); }
+  StorageStatus CommitSwap(std::string_view master_repl_id, uint64_t expected_seq,
+                           uint64_t master_max_version);
+  void Reset() noexcept;
+
+ private:
+  friend class StorageEngine;
+  CheckpointStaging(StorageEngine* owner, std::string dir) noexcept
+      : owner_(owner), dir_(std::move(dir)) {}
+
+  StorageEngine* owner_{nullptr};
+  std::string dir_;
+};
+
 // Opaque forward iterator over RocksDB WAL batches decoded into logical WalOps.
 class WalStream {
  public:
@@ -173,18 +228,20 @@ class StorageEngine {
   StorageStatus GetReplicaState(ReplicaPersistState* out) const;
   StorageStatus ApplyReplicatedOp(const WalOp& op, std::string_view master_repl_id,
                                   uint64_t master_seq_end);
-  StorageStatus CreateCheckpoint(const std::string& checkpoint_dir, CheckpointInfo* out) const;
-  StorageStatus SwapFromCheckpoint(const std::string& staging_dir, std::string_view master_repl_id,
-                                   uint64_t expected_seq, uint64_t master_max_version);
+  StorageStatus CreateCheckpoint(CheckpointSnapshot* out) const;
+  StorageStatus BeginCheckpointStaging(CheckpointStaging* out);
   StorageStatus OpenWalStream(uint64_t start_seq, std::unique_ptr<WalStream>* out,
                               bool* gap_detected) const;
   bool WaitForWriteAfter(uint64_t seq, uint32_t timeout_ms) const;
   StorageStatus FlushAll();
 
  private:
+  friend class CheckpointStaging;
   friend class WalStream;
   struct Impl;
   explicit StorageEngine(std::unique_ptr<Impl> impl);
+  StorageStatus SwapFromStaging(const std::string& staging_dir, std::string_view master_repl_id,
+                                uint64_t expected_seq, uint64_t master_max_version);
   std::unique_ptr<Impl> impl_;
 };
 

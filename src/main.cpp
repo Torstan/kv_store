@@ -146,7 +146,6 @@ int RunMain(int argc, char* argv[]) {
   executor.Start();
 
   kvstore::replication::ReplicationConfig repl_cfg;
-  repl_cfg.db_path = storage_opts.db_path;
   repl_cfg.replica_producer_id = server_cfg.io_threads;
   repl_cfg.initial_master_host = replica_host;
   repl_cfg.initial_master_port = replica_port;

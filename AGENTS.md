@@ -61,11 +61,11 @@ These project-specific outcomes are unacceptable. They may raise verification re
 | Module | Directory / Entry Points | Owns | Must NOT Depend On / Leak |
 | --- | --- | --- | --- |
 | **Protocol** | `src/protocol/resp.h`, `src/protocol/resp.cpp` | Incremental RESP2 parsing (multibulk, inline, pipelining, binary-safe limits) and geometrically-buffered RESP2 wire encoding | Sockets, `libco`, RocksDB, command semantics |
-| **Storage** | `src/storage/storage_engine.*`, `encoding.*`, `status.h`, `wal_op.*`, `rocksdb_store.*`, `replication_storage.cpp`, `type_*.cpp` | RocksDB 4-CF lifecycle (`default`, `metadata`, `zset_score`, `replication`), `atomic_flush = true`, shared LRU block cache (`--block-cache-mb`), 16 KiB blocks + Bloom filters, `iterate_upper_bound` prefix scans, `max_total_wal_size` cap + post-flush `ArchivedWalTrimmer`, Kvrocks binary codecs, order-preserving IEEE-754 double encoding, IEEE CRC32, monotonic `version` generator, passive TTL expiration, 64-stripe `StripedSharedMutex` + Dekker waiter-counted `NotifyWriteCommitted`, `PinnableSlice` probes, in-shard batch APIs (`GetBatch`/`SetBatch`/`HGetBatch`/`HSetBatch`/`SIsMemberBatch`/`SAddBatch` via `MultiGet` + merged `WriteBatch`), atomic `WriteBatch` + `PutLogData` (compact `KVOS` for `SET`, `KVOP` for other ops), `WalStream` group-commit extraction & continuity check, `Checkpoint` (`OpenForReadOnly` exact seq) & `SwapFromCheckpoint` under striped unique lock | `libco`, networking, thread pools; public headers must never include `<rocksdb/...>` |
+| **Storage** | `src/storage/storage_engine.*`, `encoding.*`, `status.h`, `wal_op.*`, `rocksdb_store.*`, `replication_storage.cpp`, `type_*.cpp` | RocksDB 4-CF lifecycle (`default`, `metadata`, `zset_score`, `replication`), `atomic_flush = true`, shared LRU block cache (`--block-cache-mb`), 16 KiB blocks + Bloom filters, `iterate_upper_bound` prefix scans, `max_total_wal_size` cap + post-flush `ArchivedWalTrimmer`, Kvrocks binary codecs, order-preserving IEEE-754 double encoding, IEEE CRC32, monotonic `version` generator, passive TTL expiration, 64-stripe `StripedSharedMutex` + Dekker waiter-counted `NotifyWriteCommitted`, `PinnableSlice` probes, in-shard batch APIs (`GetBatch`/`SetBatch`/`HGetBatch`/`HSetBatch`/`SIsMemberBatch`/`SAddBatch` via `MultiGet` + merged `WriteBatch`), atomic `WriteBatch` + `PutLogData` (`KVOP` v1 and compact `KVOS` codecs owned by `wal_op.*`), `WalStream` group-commit extraction & continuity check, move-only RAII `CheckpointSnapshot` (`OpenForReadOnly` exact seq) & `CheckpointStaging::CommitSwap` under normalized `db_path` and striped unique lock ([D009](DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs)) | `libco`, networking, thread pools; public headers must never include `<rocksdb/...>` |
 | **Runtime** | `src/runtime/mpsc_block_queue.h`, `src/runtime/shard_executor.h/.cpp` | Lock-free Moodycamel-style per-producer block MPSC queues (`acquire` consumer fast path + `seq_cst` sleep/wake Dekker fence + runtime block reclamation), FNV-1a 64-bit key sharding, 1:1 RocksDB worker thread pool (`io_threads` client producers + 1 dedicated replica applier producer) | `libco`, RESP2, RocksDB |
-| **Command** | `src/command/dispatcher.h`, `src/command/dispatcher.cpp` | Redis 6.0 command table (26 core data commands + `REPLICAOF`/`SLAVEOF`, `INFO`, `ROLE`, `PSYNC`), zero-alloc `CommandOp` dispatch, arity/type/option validation, `is_write` classification, `StorageStatus` -> RESP2 mapping, in-shard batch execution (`ExecuteSingleKeyShardBatch`) and multi-key scatter-gather merge | Sockets, `libco`, RocksDB internals |
-| **Replication** | `src/replication/replication_manager.h/.cpp`, `repl_protocol.h/.cpp` | Async master-slave state machine (1-to-N `FeedSession` sender threads, single `ReplicaClient` sync/reconnect thread), binary replication framing with CRC32 & path-traversal validation, Checkpoint transfer + WAL logical-op streaming, WAL-gap auto-fallback to full sync, `INFO replication` & `ROLE` formatting | `libco`, RocksDB internals |
-| **Server** | `src/server/server.h`, `src/server/server.cpp`, `src/server/libco_nohook_stub.cpp` | TCP listener, `Accept` loop, `libco` `IoWorker` thread pool (`co::FdWatcher` without global syscall hooks), wakeup pipes + completion `MpscBlockQueue`, per-connection coroutines with reusable `co::CoCond`, pipeline batch scatter-gather (up to 256 commands grouped per shard with 8-byte SBO stack-pointer tasks), replica read-only gating (`-READONLY`), `PSYNC` socket `detach` handoff to `ReplicationManager`, nested graceful shutdown | RocksDB internals, binary encoding; `server.h` must never include `libco` headers |
+| **Command** | `src/command/dispatcher.h`, `src/command/dispatcher.cpp` | Deep per-connection `CommandPipeline` owning Redis 6.0 command table (26 core data commands + `REPLICAOF`/`SLAVEOF`, `INFO`, `ROLE`, `PSYNC`), arity/type/option validation, replica `-READONLY` gating, admin execution & all 30-command RESP2 reply formatting (including `ROLE` via `RoleSnapshot`), reusable single/multi-key shard bucketing, and in-shard batch execution over narrow `ShardRunner` + `ReplicationControl` seams ([D009](DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs)) | Sockets, `libco`, `kvstore_replication`, RocksDB internals |
+| **Replication** | `src/replication/replication_manager.h/.cpp`, `repl_codec.h/.cpp`, `repl_transport.h/.cpp` | Async master-slave state machine (1-to-N `FeedSession` sender threads, single `ReplicaClient` sync/reconnect thread), pure zero-socket/zero-RocksDB wire codecs (`repl_codec` for PSYNC handshake & binary frames with CRC32 & path-traversal validation), POSIX framing & 64 KiB CRC32 checkpoint file streaming (`repl_transport`), WAL-gap auto-fallback to full sync, structured `RoleInfo` (`GetRoleInfo()`) & `INFO replication` formatting ([D009](DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs)) | `libco`, RocksDB internals, checkpoint/staging directory lifecycle |
+| **Server** | `src/server/server.h`, `src/server/server.cpp`, `src/server/libco_nohook_stub.cpp` | TCP listener, `Accept` loop, `libco` `IoWorker` thread pool (`co::FdWatcher` without global syscall hooks), wakeup pipes + completion `MpscBlockQueue`, per-connection coroutines with reusable `co::CoCond` + `CommandPipeline`, thin `IoWorkerShardRunner` (8-byte SBO stack-pointer tasks) & `ReplicationControlAdapter`, `PSYNC` socket `detach` handoff to `ReplicationManager`, nested graceful shutdown | RocksDB internals, binary encoding; `server.h` must never include `libco` headers |
 | **Entrypoint** | `src/main.cpp` | CLI option parsing (including `--replicaof`/`--slaveof`, `--wal-ttl-seconds`, `--wal-size-limit-mb`, `--block-cache-mb`), `SIGPIPE`/`SIGINT`/`SIGTERM` handling, startup & teardown ordering | Internal module details |
 
 ## Main Request and Replication Flow
@@ -74,27 +74,28 @@ These project-specific outcomes are unacceptable. They may raise verification re
 Client Request Path:
   TCP Client
     -> Accept thread (POSIX poll on listen_fd + wakeup pipe, round-robin fd dispatch)
-    -> IoWorker i (libco ThreadEnv, per-connection coroutine + RespParser)
-    -> CommandDispatcher::Classify (zero-alloc CommandOp)
-         - kLocal (PING) / kAdmin (REPLICAOF, SLAVEOF, INFO, ROLE): handled on IoWorker
-         - kPsync: detach fd from FdWatcher -> hand off to ReplicationManager::FeedSession
-         - is_write && ReplicationManager::IsReplica(): reject immediately (-READONLY)
-         - kSingleKey pipeline window (up to 256 cmds): grouped by shard (<= M SBO tasks, 1 CoCond wait)
-         - kMultiKey: scatter-gather grouped by shard (MGET uses GetBatch)
-    -> Shard s MpscBlockQueue -> RocksDB Worker s -> ExecuteSingleKeyShardBatch / StorageEngine
+    -> IoWorker i (libco ThreadEnv, per-connection coroutine + RespParser + CommandPipeline)
+    -> CommandPipeline::Process(parser, IoWorkerShardRunner, &out_buf)
+         - PING / REPLICAOF / SLAVEOF / INFO / ROLE: handled inside CommandPipeline (via ReplicationControlAdapter)
+         - PSYNC: stop before binary stream, flush prior replies, detach fd -> ReplicationManager::FeedSession
+         - write while ReplicationControl::IsReplica(): reject immediately (-READONLY)
+         - single-key pipeline window (up to 256 cmds) & multi-key commands (MGET uses GetBatch):
+           grouped into reusable per-shard buckets -> IoWorkerShardRunner::RunShards (<= M 8B SBO tasks, 1 CoCond wait)
+    -> Shard s MpscBlockQueue -> RocksDB Worker s -> CommandPipeline shard batch callback / StorageEngine
        (StripedSharedMutex + MultiGet / merged WriteBatch + PutLogData(WalOp) + waiter-counted Notify)
     -> IoWorker i completion MpscBlockQueue(producer=s) + coalesced wakeup pipe -> CoCond::Signal()
     -> Connection coroutine flushes ordered pipeline RESP2 replies via non-blocking write + FdWatcher
 
-Async Master-Slave Replication Path (D005):
+Async Master-Slave Replication Path (D005 / D009):
   ReplicaClient -> TCP connect to Master RESP port -> PSYNC <repl_id> <next_seq> <port>
     -> Master FeedSession (dedicated thread, 1 per replica):
-         - Full Sync (+FULLRESYNC): CreateCheckpoint -> OpenForReadOnly(exact_seq)
-           -> stream SST/MANIFEST files (CRC32) -> Replica SwapFromCheckpoint (StripedSharedMutex::LockUnique)
+         - Full Sync (+FULLRESYNC): CreateCheckpoint(&CheckpointSnapshot) -> OpenForReadOnly(exact_seq)
+           -> SendCheckpointFile / RecvCheckpointFile (64 KiB streaming CRC32) into BeginCheckpointStaging(&CheckpointStaging)
+           -> CheckpointStaging::CommitSwap (StripedSharedMutex::LockUnique)
            -> ACK(exact_seq) -> resume WAL at exact_seq + 1
          - Incremental Sync (+CONTINUE / post-fullsync): WalStream (GetUpdatesSince + group-commit
-           PutLogData extraction + unconditional seq continuity check)
-           -> stream WalOp frames (CRC32) -> Replica Submit(producer=io_threads, ShardForKey(key))
+           PutLogData extraction via wal_op + unconditional seq continuity check)
+           -> stream WalOp frames (repl_codec / repl_transport, CRC32) -> Replica Submit(producer=io_threads, ShardForKey(key))
            -> ApplyReplicatedOp (deterministic write_ts_ms TTL + atomic WriteBatch with
               replica_state & min_version) -> ACK(seq_end)
          - WAL gap / repl_id mismatch -> automatic fallback to Full Sync
@@ -111,7 +112,7 @@ Async Master-Slave Replication Path (D005):
    - Deferred compaction GC ([D003](DECISIONS.md#d003-deferred-background-compaction-gc-and-scoped-v1-command-surface)): orphaned subkeys and expired keys remain on disk until a future `CompactionFilter` is added (see Explicit Non-Goals above for D003/D005 scope boundaries).
    - Build coupling ([D004](DECISIONS.md#d004-rocksdb-as-git-submodule-and-external-local-libco-linkage)): `libco` is linked from external local path `LIBCO_DIR` (default `/Users/ginobili/code/self/libco`) rather than vendored in-repo.
    - Admin control-plane blocking TODO ([D005](DECISIONS.md#d005-asynchronous-master-slave-replication-via-rocksdb-checkpoint-full-sync-and-wal-logical-op-incremental-sync)): `REPLICAOF`/`SLAVEOF` and `REPLICAOF NO ONE` currently execute synchronously on the connection's `IoWorker` thread (joining active replication threads and calling `ResetReplId`); offloading them onto a dedicated control thread is deferred as a TODO until live topology switching under strict sibling-connection latency SLAs is required.
-   - Benchmark freshness: [docs/benchmark-report.md](docs/benchmark-report.md) reflects the D007 snapshot prior to D008 correctness hardening.
+   - Benchmark freshness: [docs/benchmark-report.md](docs/benchmark-report.md) reflects the D007 snapshot prior to D008 correctness hardening and D009 module deepening.
 
 ## Verification Entrypoints
 
@@ -120,4 +121,4 @@ Async Master-Slave Replication Path (D005):
 - Black-box differential & SIGKILL chaos replication consistency verifier: `make verify-repl`
 - Sanitizer suites: `make test-asan` (ASan + UBSan), `make test-ubsan`, `make test-tsan`
 - Format & static analysis: `make format`, `make lint`
-- Optional formal & black-box verification suites ([D008](DECISIONS.md#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential)): `make spec-proof` (Lean 4.33.1), `make spec-genmc` (Docker GenMC RC11/ARMv8), `make spec-fuzz` (LLVM libFuzzer + ASan/UBSan), `make spec-diff-redis` (black-box RESP2 differential vs Docker Redis)
+- Optional formal & black-box verification suites ([D008](DECISIONS.md#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential), [D009](DECISIONS.md#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs)): `make spec-proof` (Lean 4.33.1), `make spec-genmc` (Docker GenMC RC11/ARMv8), `make spec-fuzz` (LLVM libFuzzer + ASan/UBSan covering `RespParser`, `KVOP`/`KVOS` in `wal_op.cpp`, and replication handshake/binary codecs in `repl_codec.cpp`), `make spec-diff-redis` (black-box RESP2 differential vs Docker Redis)

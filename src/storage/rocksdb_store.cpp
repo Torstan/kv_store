@@ -143,21 +143,6 @@ class ArchivedWalTrimmer final : public rocksdb::EventListener {
   std::mutex mu_;
 };
 
-void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]) {
-  std::memcpy(out, kCompactSetLogMagic.data(), kCompactSetLogMagic.size());
-  out[4] = static_cast<char>(kCompactSetLogVersion);
-  for (size_t i = 0; i < 8; ++i) {
-    out[5 + i] = static_cast<char>((write_ts_ms >> ((7U - i) * 8U)) & 0xFFU);
-  }
-}
-
-bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms) {
-  if (!write_ts_ms || blob.size() != kCompactSetLogBytes) return false;
-  if (blob.substr(0, kCompactSetLogMagic.size()) != kCompactSetLogMagic) return false;
-  if (static_cast<uint8_t>(blob[4]) != kCompactSetLogVersion) return false;
-  return DecodeFixed64BE(blob.substr(5, 8), write_ts_ms);
-}
-
 std::string NormalizeDbPath(std::string path) {
   while (path.size() > 1 && path.back() == '/') {
     path.pop_back();

@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "protocol/resp.h"
+#include "replication/repl_codec.h"
+#include "storage/encoding.h"
 #include "storage/wal_op.h"
 
 namespace {
@@ -17,6 +19,9 @@ using kvstore::protocol::CommandArgs;
 using kvstore::protocol::ParseStatus;
 using kvstore::protocol::RespLimits;
 using kvstore::protocol::RespParser;
+using kvstore::replication::FrameType;
+using kvstore::replication::PsyncReply;
+using kvstore::replication::ReplFrame;
 using kvstore::storage::FieldValueView;
 using kvstore::storage::WalOp;
 using kvstore::storage::WalOpType;
@@ -168,14 +173,143 @@ void FuzzWalOp(const uint8_t* data, size_t size) {
   CheckWalOpBlob(guided);
 }
 
+// Target 2: Compact SET WAL marker (KVOS v1) & inline String metadata reconstruction.
+void FuzzCompactSetWalOp(const uint8_t* data, size_t size) {
+  const std::string_view raw(reinterpret_cast<const char*>(data), size);
+  uint64_t ts = 0;
+  if (kvstore::storage::DecodeCompactSetLogData(raw, &ts)) {
+    char re[kvstore::storage::kCompactSetLogBytes];
+    kvstore::storage::EncodeCompactSetLogData(ts, re);
+    if (std::string_view(re, sizeof(re)) != raw) {
+      FailContract("DecodeCompactSetLogData round-trip mismatch");
+    }
+  }
+
+  if (size < 2) return;
+  const size_t key_len = std::min<size_t>(data[0], size - 2);
+  const std::string_view meta_key(reinterpret_cast<const char*>(data + 1), key_len);
+  const std::string_view meta_val(reinterpret_cast<const char*>(data + 1 + key_len),
+                                  size - 1 - key_len);
+
+  WalOp raw_op;
+  (void)kvstore::storage::DecodeCompactSetWalOp(raw, meta_key, meta_val, &raw_op);
+
+  // Magic-guided KVOS blob paired with arbitrary metadata_cf value.
+  char marker[kvstore::storage::kCompactSetLogBytes];
+  const uint64_t guided_ts = static_cast<uint64_t>(data[size - 1]) * 1000ULL;
+  kvstore::storage::EncodeCompactSetLogData(guided_ts, marker);
+  WalOp op;
+  if (kvstore::storage::DecodeCompactSetWalOp(std::string_view(marker, sizeof(marker)), meta_key,
+                                              meta_val, &op)) {
+    if (op.type != WalOpType::kSet || op.write_ts_ms != guided_ts || op.key != meta_key) {
+      FailContract("DecodeCompactSetWalOp populated inconsistent WalOp");
+    }
+    std::string encoded;
+    kvstore::storage::EncodeWalOp(op, &encoded);
+    WalOp decoded;
+    if (!kvstore::storage::DecodeWalOp(encoded, &decoded) || !WalOpEquals(op, decoded)) {
+      FailContract("KVOS -> KVOP round-trip mismatch");
+    }
+  }
+}
+
+// Target 3: Replication handshake (+FULLRESYNC/+CONTINUE) & binary ReplFrame codecs.
+void CheckReplFrame(std::string_view wire) {
+  ReplFrame frame;
+  if (!kvstore::replication::DecodeReplFrame(wire, &frame)) return;
+
+  std::string re;
+  switch (frame.type) {
+    case FrameType::kFileHeader:
+      if (!kvstore::replication::IsSafeCheckpointFilename(frame.file_header.relative_name)) {
+        FailContract("DecodeReplFrame accepted unsafe checkpoint filename");
+      }
+      if (!kvstore::replication::EncodeFileHeaderFrame(frame.file_header, &re)) {
+        FailContract("EncodeFileHeaderFrame failed on decoded frame");
+      }
+      break;
+    case FrameType::kFullSyncEnd:
+    case FrameType::kHeartbeat:
+    case FrameType::kAck:
+      kvstore::replication::EncodeU64Frame(frame.type, frame.u64_value, &re);
+      break;
+    case FrameType::kWalOp:
+      if (frame.wal_op.seq_end < frame.wal_op.seq_start) {
+        FailContract("DecodeReplFrame accepted inverted WalOp seq range");
+      }
+      if (!kvstore::replication::EncodeWalOpFrame(frame.wal_op.seq_start, frame.wal_op.seq_end,
+                                                  frame.wal_op.payload, &re)) {
+        FailContract("EncodeWalOpFrame failed on decoded frame");
+      }
+      break;
+    case FrameType::kResyncRequired:
+      kvstore::replication::EncodeResyncRequiredFrame(frame.message, &re);
+      break;
+  }
+  if (re != wire) {
+    FailContract("DecodeReplFrame -> Encode round-trip mismatch");
+  }
+}
+
+void FuzzReplCodec(const uint8_t* data, size_t size) {
+  if (size == 0) return;
+  const std::string_view raw(reinterpret_cast<const char*>(data), size);
+
+  // Handshake parser (raw + prefix-guided).
+  auto check_psync = [](std::string_view line) {
+    PsyncReply reply;
+    if (!kvstore::replication::ParsePsyncReply(line, &reply)) return;
+    const std::string re = (reply.kind == PsyncReply::Kind::kContinue)
+                               ? kvstore::replication::FormatContinueReply(reply.master_repl_id)
+                               : kvstore::replication::FormatFullResyncReply(
+                                     reply.master_repl_id, reply.checkpoint_seq,
+                                     reply.master_max_version, reply.file_count);
+    PsyncReply reply2;
+    if (re.size() < 2 ||
+        !kvstore::replication::ParsePsyncReply(std::string_view(re).substr(0, re.size() - 2),
+                                               &reply2) ||
+        reply2.kind != reply.kind || reply2.master_repl_id != reply.master_repl_id ||
+        reply2.checkpoint_seq != reply.checkpoint_seq ||
+        reply2.master_max_version != reply.master_max_version ||
+        reply2.file_count != reply.file_count) {
+      FailContract("ParsePsyncReply round-trip mismatch");
+    }
+  };
+  check_psync(raw);
+  check_psync(std::string("+FULLRESYNC ") + std::string(raw));
+  check_psync(std::string("+CONTINUE ") + std::string(raw));
+
+  // Binary frame parser (raw + guided CRC-valid kWalOp).
+  CheckReplFrame(raw);
+  if (size >= 16) {
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    kvstore::storage::DecodeFixed64BE(raw.substr(0, 8), &s1);
+    kvstore::storage::DecodeFixed64BE(raw.substr(8, 8), &s2);
+    std::string guided_wal;
+    if (kvstore::replication::EncodeWalOpFrame(s1, s2, raw.substr(16), &guided_wal)) {
+      CheckReplFrame(guided_wal);
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size == 0) return 0;
-  if ((data[0] & 1U) == 0) {
-    FuzzRespParser(data + 1, size - 1);
-  } else {
-    FuzzWalOp(data + 1, size - 1);
+  switch (data[0] & 3U) {
+    case 0:
+      FuzzRespParser(data + 1, size - 1);
+      break;
+    case 1:
+      FuzzWalOp(data + 1, size - 1);
+      break;
+    case 2:
+      FuzzCompactSetWalOp(data + 1, size - 1);
+      break;
+    default:
+      FuzzReplCodec(data + 1, size - 1);
+      break;
   }
   return 0;
 }

@@ -33,12 +33,6 @@ inline constexpr std::string_view kReplSelfIdKey = "self_repl_id";
 inline constexpr std::string_view kReplReplicaStateKey = "replica_state";
 inline constexpr std::string_view kReplMinVersionKey = "min_version";
 
-// Compact WAL-internal LogData marker for master SET operations (reconstructed from the
-// immediately preceding PutCF on metadata_cf, avoiding double-storing large string values in WAL).
-inline constexpr std::string_view kCompactSetLogMagic = "KVOS";
-inline constexpr uint8_t kCompactSetLogVersion = 1;
-inline constexpr size_t kCompactSetLogBytes = 4 + 1 + 8;
-
 class ArchivedWalTrimmer;
 
 // Cache-line-striped read-write lock: normal read/write ops acquire only their thread's own
@@ -134,6 +128,7 @@ struct StorageEngine::Impl {  // NOLINT(clang-analyzer-optin.performance.Padding
   std::string self_repl_id;
   std::function<uint64_t()> clock_ms;
   uint32_t metadata_cf_id{0};
+  mutable std::atomic<uint64_t> next_transient_id{1};
 
   // Monotonic compound-key version generator isolated from read-mostly fields.
   alignas(kStorageCacheLine) VersionGenerator version_gen;
@@ -228,7 +223,5 @@ bool DecodeReplicaPersistState(std::string_view raw, ReplicaPersistState* out);
 std::string GenerateReplId();
 std::string NormalizeDbPath(std::string path);
 void CleanupTransientDirsOnOpen(const std::string& db_path);
-void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]);
-bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms);
 
 }  // namespace kvstore::storage

@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "runtime/shard_executor.h"
 #include "storage/status.h"
@@ -13,11 +14,26 @@
 namespace kvstore::replication {
 
 struct ReplicationConfig {
-  std::string db_path;
   size_t replica_producer_id{0};
   size_t max_replicas{64};
   std::string initial_master_host;
   uint16_t initial_master_port{0};
+};
+
+struct ReplicaPeerInfo {
+  std::string ip;
+  uint16_t port{0};
+  uint64_t offset{0};
+};
+
+struct RoleInfo {
+  bool is_replica{false};
+  uint64_t master_repl_offset{0};
+  std::vector<ReplicaPeerInfo> replicas;
+  std::string master_host;
+  uint16_t master_port{0};
+  std::string link_state;
+  uint64_t slave_repl_offset{0};
 };
 
 // Coordinates asynchronous master-slave replication (full Checkpoint sync + incremental WAL op
@@ -48,7 +64,7 @@ class ReplicationManager {
                                std::string* err_out);
 
   std::string FormatInfoReplication() const;
-  void FormatRoleReply(std::string* out_resp) const;
+  RoleInfo GetRoleInfo() const;
 
  private:
   struct Impl;

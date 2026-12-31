@@ -51,11 +51,22 @@ struct FieldValueView {
   std::string_view value;
 };
 
+// Compact WAL-internal LogData marker for master SET operations (reconstructed from the
+// immediately preceding PutCF on metadata_cf, avoiding double-storing large string values in WAL).
+inline constexpr std::string_view kCompactSetLogMagic = "KVOS";
+inline constexpr uint8_t kCompactSetLogVersion = 1;
+inline constexpr size_t kCompactSetLogBytes = 4 + 1 + 8;
+
 void EncodeWalOp(const WalOp& op, std::string* out);
 void EncodeHSetWalOp(uint64_t write_ts_ms, std::string_view key, const FieldValueView* fields,
                      size_t count, std::string* out);
 void EncodeSAddWalOp(uint64_t write_ts_ms, std::string_view key, const std::string_view* members,
                      size_t count, std::string* out);
 bool DecodeWalOp(std::string_view bytes, WalOp* out);
+
+void EncodeCompactSetLogData(uint64_t write_ts_ms, char out[kCompactSetLogBytes]);
+bool DecodeCompactSetLogData(std::string_view blob, uint64_t* write_ts_ms);
+bool DecodeCompactSetWalOp(std::string_view log_blob, std::string_view meta_key,
+                           std::string_view meta_val, WalOp* out);
 
 }  // namespace kvstore::storage

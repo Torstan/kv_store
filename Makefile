@@ -63,6 +63,7 @@ spec-fuzz:
 		-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Isrc \
 		tests/formal/fuzz_protocol_parsers.cpp \
 		src/protocol/resp.cpp src/storage/encoding.cpp src/storage/wal_op.cpp \
+		src/replication/repl_codec.cpp \
 		-o /tmp/kvstore_fuzz
 	ASAN_OPTIONS="halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0" \
 		UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \

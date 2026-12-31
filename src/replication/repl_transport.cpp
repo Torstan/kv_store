@@ -1,4 +1,4 @@
-#include "replication/repl_protocol.h"
+#include "replication/repl_transport.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <fstream>
 #include <string>
+#include <string_view>
 
 #include "storage/encoding.h"
 
@@ -20,8 +22,6 @@ namespace kvstore::replication {
 
 namespace {
 
-constexpr size_t kMaxWalOpPayloadBytes = 128U * 1024U * 1024U;
-constexpr size_t kMaxNameBytes = 4096U;
 constexpr int kPollSliceMs = 50;
 
 int SendFlags() noexcept {
@@ -37,17 +37,6 @@ bool SetNonBlocking(int fd) {
   if (fl < 0) return false;
   unsigned int ufl = static_cast<unsigned int>(fl) | static_cast<unsigned int>(O_NONBLOCK);
   return ::fcntl(fd, F_SETFL, static_cast<int>(ufl)) >= 0;
-}
-
-uint16_t DecodeU16BE(const uint8_t* p) {
-  return static_cast<uint16_t>((static_cast<unsigned int>(p[0]) << 8U) |
-                               static_cast<unsigned int>(p[1]));
-}
-
-void EncodeU16BE(uint16_t v, std::string* out) {
-  const unsigned int uv = static_cast<unsigned int>(v);
-  out->push_back(static_cast<char>((uv >> 8U) & 0xFFU));
-  out->push_back(static_cast<char>(uv & 0xFFU));
 }
 
 }  // namespace
@@ -233,138 +222,89 @@ int PollReadable(int fd, int timeout_ms, const std::atomic<bool>& cancel) {
   return 1;
 }
 
-bool IsSafeCheckpointFilename(std::string_view name) {
-  if (name.empty() || name.size() > kMaxNameBytes) return false;
-  if (name == "." || name == "..") return false;
-  for (char c : name) {
-    if (c == '/' || c == '\\' || c == '\0') return false;
-  }
-  return true;
-}
-
 bool SendFileHeader(int fd, const FileHeaderFrame& hdr, const std::atomic<bool>& cancel) {
-  if (!IsSafeCheckpointFilename(hdr.relative_name)) return false;
   std::string buf;
-  buf.reserve(1 + 2 + hdr.relative_name.size() + 8 + 4);
-  buf.push_back(static_cast<char>(FrameType::kFileHeader));
-  EncodeU16BE(static_cast<uint16_t>(hdr.relative_name.size()), &buf);
-  buf.append(hdr.relative_name);
-  storage::EncodeFixed64BE(hdr.file_size, &buf);
-  storage::EncodeFixed32BE(hdr.crc32, &buf);
+  if (!EncodeFileHeaderFrame(hdr, &buf)) return false;
   return SendAll(fd, buf.data(), buf.size(), cancel);
-}
-
-bool RecvFileHeaderBody(int fd, FileHeaderFrame* hdr, const std::atomic<bool>& cancel) {
-  if (!hdr) return false;
-  uint8_t len_buf[2];
-  if (!RecvExact(fd, len_buf, 2, cancel)) return false;
-  const uint16_t name_len = DecodeU16BE(len_buf);
-  if (name_len == 0 || name_len > kMaxNameBytes) return false;
-
-  std::string name(name_len, '\0');
-  if (!RecvExact(fd, name.data(), name_len, cancel)) return false;
-  if (!IsSafeCheckpointFilename(name)) return false;
-
-  char meta[12];
-  if (!RecvExact(fd, meta, 12, cancel)) return false;
-  uint64_t fsize = 0;
-  uint32_t crc = 0;
-  if (!storage::DecodeFixed64BE(std::string_view(meta, 8), &fsize) ||
-      !storage::DecodeFixed32BE(std::string_view(meta + 8, 4), &crc)) {
-    return false;
-  }
-
-  hdr->relative_name = std::move(name);
-  hdr->file_size = fsize;
-  hdr->crc32 = crc;
-  return true;
 }
 
 bool SendU64Frame(int fd, FrameType type, uint64_t value, const std::atomic<bool>& cancel) {
   std::string buf;
-  buf.reserve(9);
-  buf.push_back(static_cast<char>(type));
-  storage::EncodeFixed64BE(value, &buf);
+  EncodeU64Frame(type, value, &buf);
   return SendAll(fd, buf.data(), buf.size(), cancel);
-}
-
-bool RecvU64FrameBody(int fd, uint64_t* value, const std::atomic<bool>& cancel) {
-  if (!value) return false;
-  char buf[8];
-  if (!RecvExact(fd, buf, 8, cancel)) return false;
-  return storage::DecodeFixed64BE(std::string_view(buf, 8), value);
 }
 
 bool SendWalOpFrame(int fd, uint64_t seq_start, uint64_t seq_end, std::string_view payload,
                     const std::atomic<bool>& cancel) {
-  if (payload.size() > kMaxWalOpPayloadBytes) return false;
   std::string hdr;
-  hdr.reserve(1 + 8 + 8 + 4);
-  hdr.push_back(static_cast<char>(FrameType::kWalOp));
-  storage::EncodeFixed64BE(seq_start, &hdr);
-  storage::EncodeFixed64BE(seq_end, &hdr);
-  storage::EncodeFixed32BE(static_cast<uint32_t>(payload.size()), &hdr);
-
-  uint32_t crc = storage::Crc32(std::string_view(hdr.data() + 1, hdr.size() - 1), 0);
-  crc = storage::Crc32(payload, crc);
   std::string crc_buf;
-  storage::EncodeFixed32BE(crc, &crc_buf);
-
+  if (!EncodeWalOpFrameHeaderAndCrc(seq_start, seq_end, payload, &hdr, &crc_buf)) return false;
   if (!SendAll(fd, hdr.data(), hdr.size(), cancel)) return false;
   if (!payload.empty() && !SendAll(fd, payload.data(), payload.size(), cancel)) return false;
   return SendAll(fd, crc_buf.data(), crc_buf.size(), cancel);
 }
 
-bool RecvWalOpFrameBody(int fd, WalOpFrame* frame, const std::atomic<bool>& cancel) {
-  if (!frame) return false;
-  char hdr[20];
-  if (!RecvExact(fd, hdr, 20, cancel)) return false;
-  uint64_t seq_start = 0;
-  uint64_t seq_end = 0;
-  uint32_t payload_len = 0;
-  if (!storage::DecodeFixed64BE(std::string_view(hdr, 8), &seq_start) ||
-      !storage::DecodeFixed64BE(std::string_view(hdr + 8, 8), &seq_end) ||
-      !storage::DecodeFixed32BE(std::string_view(hdr + 16, 4), &payload_len)) {
-    return false;
-  }
-  if (seq_end < seq_start || payload_len > kMaxWalOpPayloadBytes) return false;
-
-  std::string payload(payload_len, '\0');
-  if (payload_len > 0 && !RecvExact(fd, payload.data(), payload_len, cancel)) return false;
-
-  char crc_raw[4];
-  if (!RecvExact(fd, crc_raw, 4, cancel)) return false;
-  uint32_t expected_crc = 0;
-  if (!storage::DecodeFixed32BE(std::string_view(crc_raw, 4), &expected_crc)) return false;
-
-  uint32_t actual_crc = storage::Crc32(std::string_view(hdr, 20), 0);
-  actual_crc = storage::Crc32(payload, actual_crc);
-  if (actual_crc != expected_crc) return false;
-
-  frame->seq_start = seq_start;
-  frame->seq_end = seq_end;
-  frame->payload = std::move(payload);
-  return true;
-}
-
 bool SendResyncRequiredFrame(int fd, std::string_view msg, const std::atomic<bool>& cancel) {
-  const uint16_t len = static_cast<uint16_t>(std::min(msg.size(), kMaxNameBytes));
   std::string buf;
-  buf.reserve(3 + len);
-  buf.push_back(static_cast<char>(FrameType::kResyncRequired));
-  EncodeU16BE(len, &buf);
-  buf.append(msg.substr(0, len));
+  EncodeResyncRequiredFrame(msg, &buf);
   return SendAll(fd, buf.data(), buf.size(), cancel);
 }
 
-bool RecvResyncRequiredBody(int fd, std::string* msg, const std::atomic<bool>& cancel) {
-  if (!msg) return false;
-  uint8_t len_buf[2];
-  if (!RecvExact(fd, len_buf, 2, cancel)) return false;
-  const uint16_t len = DecodeU16BE(len_buf);
-  if (len > kMaxNameBytes) return false;
-  msg->assign(len, '\0');
-  return len == 0 || RecvExact(fd, msg->data(), len, cancel);
+bool RecvReplFrame(int fd, ReplFrame* frame, const std::atomic<bool>& cancel, int timeout_ms) {
+  struct SocketReadCtx {
+    int fd;
+    const std::atomic<bool>& cancel;
+    int timeout_ms;
+  };
+  SocketReadCtx ctx{fd, cancel, timeout_ms};
+  return DecodeReplFrameFrom(
+      [](void* raw_ctx, void* dst, size_t len) -> bool {
+        const auto* c = static_cast<const SocketReadCtx*>(raw_ctx);
+        return RecvExact(c->fd, dst, len, c->cancel, c->timeout_ms);
+      },
+      &ctx, frame);
+}
+
+bool SendCheckpointFile(int fd, const std::filesystem::path& file_path, const FileHeaderFrame& hdr,
+                        const std::atomic<bool>& cancel) {
+  if (!SendFileHeader(fd, hdr, cancel)) return false;
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+
+  char buf[64 * 1024];
+  uint64_t sent = 0;
+  while (sent < hdr.file_size) {
+    if (cancel.load(std::memory_order_acquire)) return false;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), hdr.file_size - sent));
+    ifs.read(buf, static_cast<std::streamsize>(want));
+    const std::streamsize got = ifs.gcount();
+    if (got <= 0) return false;
+    if (!SendAll(fd, buf, static_cast<size_t>(got), cancel, 10000)) return false;
+    sent += static_cast<uint64_t>(got);
+  }
+  return true;
+}
+
+bool RecvCheckpointFile(int fd, const std::filesystem::path& dst_path, const FileHeaderFrame& hdr,
+                        const std::atomic<bool>& cancel, int timeout_ms) {
+  std::ofstream ofs(dst_path, std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open()) return false;
+
+  char buf[64 * 1024];
+  uint64_t remaining = hdr.file_size;
+  uint32_t crc = 0;
+  while (remaining > 0) {
+    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), remaining));
+    if (!RecvExact(fd, buf, chunk, cancel, timeout_ms)) return false;
+    ofs.write(buf, static_cast<std::streamsize>(chunk));
+    if (!ofs.good()) return false;
+    crc = storage::Crc32(std::string_view(buf, chunk), crc);
+    remaining -= chunk;
+  }
+  ofs.flush();
+  if (!ofs.good()) return false;
+  ofs.close();
+  return crc == hdr.crc32;
 }
 
 }  // namespace kvstore::replication

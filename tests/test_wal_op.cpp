@@ -379,7 +379,6 @@ KV_TEST(WalStreamReplayAllTypesAndDeterministicTtlUnderClockSkew) {
 KV_TEST(CheckpointConcurrentNonIdempotentWritesExactHandoff) {
   kvstore::test::TempDir master_dir("ckpt_master");
   kvstore::test::TempDir slave_dir("ckpt_slave");
-  kvstore::test::TempDir work_dir("ckpt_work");
 
   auto master = OpenDb(master_dir.Path());
   auto slave = OpenDb(slave_dir.Path());
@@ -415,23 +414,32 @@ KV_TEST(CheckpointConcurrentNonIdempotentWritesExactHandoff) {
   });
 
   std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  const std::string ckpt_dir = work_dir.Path() + "/checkpoint";
-  CheckpointInfo ckpt_info;
-  StorageStatus ckpt_status = master->CreateCheckpoint(ckpt_dir, &ckpt_info);
+  CheckpointSnapshot ckpt;
+  StorageStatus ckpt_status = master->CreateCheckpoint(&ckpt);
 
   t_counter.join();
   t_list.join();
 
   ASSERT_TRUE(ckpt_status.ok());
+  ASSERT_TRUE(ckpt.Valid());
+  const CheckpointInfo ckpt_info = ckpt.Info();
   ASSERT_TRUE(!ckpt_info.files.empty());
+  const std::string ckpt_dir_path = ckpt.Dir();
+  EXPECT_TRUE(std::filesystem::exists(ckpt_dir_path));
 
-  // Copy checkpoint files into a staging directory and swap into slave.
-  const std::string staging_dir = slave_dir.Path() + ".staging_test";
-  ASSERT_TRUE(CopyDirectoryFiles(ckpt_dir, staging_dir));
-  ASSERT_TRUE(slave
-                  ->SwapFromCheckpoint(staging_dir, master->ReplId(), ckpt_info.exact_seq,
-                                       ckpt_info.max_version)
-                  .ok());
+  // Copy checkpoint files into a StorageEngine-owned staging handle and commit swap into slave.
+  CheckpointStaging staging;
+  ASSERT_TRUE(slave->BeginCheckpointStaging(&staging).ok());
+  ASSERT_TRUE(staging.Valid());
+  ASSERT_TRUE(CopyDirectoryFiles(ckpt.Dir(), staging.Dir()));
+  ASSERT_TRUE(
+      staging.CommitSwap(master->ReplId(), ckpt_info.exact_seq, ckpt_info.max_version).ok());
+  EXPECT_FALSE(staging.Valid());
+
+  // Releasing the CheckpointSnapshot cleans up its temporary checkpoint directory immediately.
+  ckpt.Reset();
+  EXPECT_FALSE(ckpt.Valid());
+  EXPECT_FALSE(std::filesystem::exists(ckpt_dir_path));
 
   // Stream incremental WAL strictly from exact_seq + 1 and apply to slave.
   ASSERT_TRUE(ReplayWalToSlave(*master, *slave, ckpt_info.exact_seq + 1));
@@ -479,20 +487,28 @@ KV_TEST(WalGapDetectionAfterWalEvictionAndCorruptedSwapProtection) {
     EXPECT_TRUE(gap);
   }
 
-  // Part 2: Corrupted staging directory must be rejected without damaging existing slave DB.
+  // Part 2: Corrupted staging directory must be rejected without damaging existing slave DB, and
+  // uncommitted CheckpointStaging must auto-clean on scope exit.
   {
     kvstore::test::TempDir dir("swap_corrupt");
-    auto db = OpenDb(dir.Path());
+    auto db = OpenDb(dir.Path() + "///");
     ASSERT_TRUE(db != nullptr);
     ASSERT_TRUE(db->Set("keep_me", "intact").ok());
 
-    kvstore::test::TempDir bad_stage("bad_stage");
+    std::string stage_path;
     {
-      std::ofstream ofs(bad_stage.Path() + "/CURRENT");
-      ofs << "CORRUPTED_MANIFEST\n";
+      CheckpointStaging bad_stage;
+      ASSERT_TRUE(db->BeginCheckpointStaging(&bad_stage).ok());
+      stage_path = bad_stage.Dir();
+      EXPECT_TRUE(std::filesystem::exists(stage_path));
+      {
+        std::ofstream ofs(stage_path + "/CURRENT");
+        ofs << "CORRUPTED_MANIFEST\n";
+      }
+      StorageStatus s = bad_stage.CommitSwap("fake_repl_id", 999, 1);
+      EXPECT_FALSE(s.ok());
     }
-    StorageStatus s = db->SwapFromCheckpoint(bad_stage.Path(), "fake_repl_id", 999, 1);
-    EXPECT_FALSE(s.ok());
+    EXPECT_FALSE(std::filesystem::exists(stage_path));
 
     std::optional<std::string> val;
     ASSERT_TRUE(db->Get("keep_me", &val).ok());
@@ -795,6 +811,44 @@ KV_TEST(DecodeWalOpRejectsNaNScoreInZAdd) {
 
   WalOp decoded;
   EXPECT_FALSE(DecodeWalOp(raw, &decoded));
+}
+
+KV_TEST(CompactSetWalOpCodecRoundTripAndValidation) {
+  char marker[kCompactSetLogBytes];
+  EncodeCompactSetLogData(1700001234567ULL, marker);
+
+  uint64_t ts = 0;
+  ASSERT_TRUE(DecodeCompactSetLogData(std::string_view(marker, sizeof(marker)), &ts));
+  EXPECT_EQ(ts, uint64_t{1700001234567ULL});
+
+  // Reject bad magic, bad version, and wrong length.
+  EXPECT_FALSE(DecodeCompactSetLogData("KVOP\x01\0\0\0\0\0\0\0\0", &ts));
+  std::string bad_ver(marker, sizeof(marker));
+  bad_ver[4] = 2;
+  EXPECT_FALSE(DecodeCompactSetLogData(bad_ver, &ts));
+  EXPECT_FALSE(DecodeCompactSetLogData(std::string_view(marker, sizeof(marker) - 1), &ts));
+
+  // Reconstruct full WalOp::kSet from KVOS marker + metadata_cf inline String value.
+  std::string encoded_str;
+  EncodeStringValue(1700009999000ULL, std::string_view("bin\0val", 7), &encoded_str);
+  WalOp op;
+  ASSERT_TRUE(
+      DecodeCompactSetWalOp(std::string_view(marker, sizeof(marker)), "my_key", encoded_str, &op));
+  EXPECT_EQ(op.type, WalOpType::kSet);
+  EXPECT_EQ(op.write_ts_ms, uint64_t{1700001234567ULL});
+  EXPECT_EQ(op.key, std::string("my_key"));
+  EXPECT_EQ(op.value, std::string("bin\0val", 7));
+  EXPECT_EQ(op.expire_at_ms, uint64_t{1700009999000ULL});
+
+  // Reject non-String metadata value (e.g. Hash metadata).
+  Metadata hash_meta;
+  hash_meta.type = KeyType::kHash;
+  hash_meta.version = 1;
+  hash_meta.size = 1;
+  std::string encoded_hash;
+  hash_meta.Encode(&encoded_hash);
+  EXPECT_FALSE(
+      DecodeCompactSetWalOp(std::string_view(marker, sizeof(marker)), "my_key", encoded_hash, &op));
 }
 
 KV_TEST_MAIN()

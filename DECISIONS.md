@@ -103,6 +103,7 @@ This file records significant architectural decisions and deliberate deferrals f
 - **Revisions**:
   - **2026-12-25**: Cross-referenced subsequent updates — [D006](#d006-compact-set-wal-reference-post-flush-archived-wal-trimming-shared-block-cache-and-geometric-resp2-encoding) added compact 13-byte `KVOS` WAL records for `SET` (retaining `KVOP` v1 compatibility) and post-flush `ArchivedWalTrimmer`; [D007](#d007-striped-db-lock-waiter-counted-write-notification-pipeline-batch-scatter-gather-and-in-shard-batch-storage-apis) replaced the single `db_mu` with 64-stripe `StripedSharedMutex` (all stripes acquired exclusively during `SwapFromCheckpoint`) and waiter-counted `NotifyWriteCommitted`; [D008](#d008-lean-implementation-independent-verification-targets-lean-4-genmc-libfuzzer-real-redis-differential) formalized D005's observable contract in `spec/lean/ReplSpec.lean` and hardened `+FULLRESYNC` / `WalOp` validation.
   - **2026-12-30**: Recorded known control-plane limitation (TODO) — `REPLICAOF`/`SLAVEOF` and `REPLICAOF NO ONE` currently execute synchronously on the connection's `IoWorker` thread (`ReplicaOf`/`PromoteToMaster` join active replication threads and call `ResetReplId`); offloading them onto a dedicated background control thread is deferred to keep the thread model minimal unless live topology switching under strict sibling-connection latency SLAs is required.
+  - **2026-12-31**: Cross-referenced [D009](#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs) — Checkpoint/staging directory lifecycles moved exclusively into `StorageEngine` RAII handles (`CheckpointSnapshot`/`CheckpointStaging`, removing `ReplicationConfig::db_path`), `ROLE` RESP2 formatting moved to `src/command/` via `RoleInfo`, and `repl_protocol` split into pure `repl_codec` and socket `repl_transport` while preserving D005 wire and semantic compatibility.
 
 ---
 
@@ -122,6 +123,8 @@ This file records significant architectural decisions and deliberate deferrals f
   - Adding LZ4/ZSTD compression dependencies: violates zero-external-library build contract (D004) and still would not bound uncompacted/archived WAL growth on incompressible payloads.
 - **Reversal Cost**: Low (confined to `src/protocol/resp.cpp`, `src/command/dispatcher.cpp`, and `src/storage/`; `KVOP` v1 WAL decoding and D001/D005 wire/data contracts remain unchanged).
 - **Revisit Conditions**: If compound write commands (`HSET`/`LPUSH`/`RPUSH`) also require WAL payload deduplication or if RocksDB upstream removes the 600s `WAL_size_limit_MB` purge throttle.
+- **Revisions**:
+  - **2026-12-31**: Cross-referenced [D009](#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs) — moved `KVOS` compact `SET` WAL LogData codecs from `rocksdb_store` into RocksDB-free `wal_op` alongside `KVOP` v1 with identical binary encoding.
 
 ---
 
@@ -144,6 +147,7 @@ This file records significant architectural decisions and deliberate deferrals f
 - **Revisit Conditions**: If single-connection `d=1` non-pipelined throughput becomes the primary bottleneck (would require revisiting D002's dual-pool boundary) or if `ZSET`/`LIST` deep-pipeline write workloads also warrant dedicated in-shard batch APIs.
 - **Revisions**:
   - **2026-12-30**: Noted post-D007 API consolidation — `HSetSingle`/`SAddSingle` were merged into `(const T*, size_t)` view overloads on `StorageEngine::HSet` / `StorageEngine::SAdd` (and the redundant `MultiKeyOp` enum was removed in favor of `CommandOp`) without altering D007's batch execution strategy.
+  - **2026-12-31**: Cross-referenced [D009](#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs) — encapsulated `CommandOp`, pipeline windowing, single/multi-key shard bucketing, and admin/read-only enforcement inside per-connection `CommandPipeline` while preserving D007's reusable buffers, 8-byte SBO shard tasks, and in-shard batch storage APIs.
 
 ---
 
@@ -171,3 +175,24 @@ This file records significant architectural decisions and deliberate deferrals f
   - Relying solely on in-repo C++ unit/E2E tests: shares implementation assumptions and misses weak-memory interleavings, parser fuzzing edge cases, and subtle Redis 6.0 semantic discrepancies.
 - **Reversal Cost**: Low (`spec/lean/`, `tests/formal/`, and the 4 optional `Makefile` targets are completely decoupled from `src/` and `CMakeLists.txt`).
 - **Revisit Conditions**: Whenever new lock-free handshakes, wire parsers, or Redis command families are added.
+- **Revisions**:
+  - **2026-12-31**: Cross-referenced [D009](#d009-deepened-module-boundaries-raii-checkpointstaging-commandpipeline-decoupling-and-split-replication-wire-codecs) — expanded zero-RocksDB `make spec-fuzz` to cover `KVOS` compact-SET reconstruction (`wal_op.cpp`) and replication handshake/binary-frame parsers (`repl_codec.cpp`).
+
+---
+
+## D009: Deepened Module Boundaries (RAII Checkpoint/Staging, `CommandPipeline` Decoupling, and Split Replication Wire Codecs)
+
+- **Date**: 2026-12-31
+- **Status**: Accepted
+- **Context / Boundary**: Architecture health review at `ad59d4f` identified three cross-module boundary leaks across the highest-churn co-change clusters (`src/storage/`, `src/command/`, `src/server/`, `src/replication/`): (1) transient checkpoint/staging directory naming was split between `StorageEngine` (normalization and startup cleanup) and `ReplicationManager` (manual `config.db_path + ".staging_*"` construction), causing full sync to fail with `ENOENT` when `--db-path` carried a trailing slash; (2) `CommandDispatcher` exposed 17 internal DTOs/static methods, forcing `server.cpp`'s `IoWorker` to own admin execution (`INFO`/`ROLE`/`REPLICAOF`), duplicated `-READONLY` checks, key-index assumptions, and a per-command `std::map` for multi-key commands; (3) replication handshake formatting/parsing (`+FULLRESYNC`/`+CONTINUE`) lived inline inside `ReplicationManager`, binary frame decoding was coupled to POSIX sockets (`repl_protocol`), and `KVOS` compact-SET WAL codecs lived behind `<rocksdb/db.h>` in `rocksdb_store`, preventing direct in-memory unit testing and zero-RocksDB `make spec-fuzz` coverage.
+- **Choice**:
+  - **C1 — Exclusive `StorageEngine` Transient Directory RAII**: Replace `CreateCheckpoint(dir, out)` / `SwapFromCheckpoint(dir, ...)` with move-only RAII handles `CheckpointSnapshot` (`Dir()`, `Info()`, `Reset()`) and `CheckpointStaging` (`Dir()`, `CommitSwap(...)`) rooted strictly under `StorageEngine`'s normalized `db_path`, and remove `ReplicationConfig::db_path` and `ScopedDirCleanup` from `src/replication/`.
+  - **C2 — Deep Per-Connection `CommandPipeline` with Narrow Inversion-of-Control Interfaces**: Encapsulate command classification, `CommandOp`, single/multi-key reusable shard buckets (eliminating per-`MGET`/`DEL`/`EXISTS` `std::map`), single-point `-READONLY` gating, and all 30-command RESP2 formatting (including `ROLE` via structured `RoleInfo`/`RoleSnapshot`) inside `CommandPipeline`. Keep `kvstore_command` decoupled from both `libco` and `kvstore_replication` by introducing narrow `ShardRunner` (preserving D007's 8-byte SBO stack-pointer tasks and single `CoCond` wait) and `ReplicationControl` interfaces bridged by thin adapters in `src/server/server.cpp`.
+  - **C3 — Pure `repl_codec` / `repl_transport` Split and `KVOS` Consolidation in `wal_op`**: Split `repl_protocol` into RocksDB/socket-free `src/replication/repl_codec.{h,cpp}` (owning `PSYNC`/`+FULLRESYNC`/`+CONTINUE` handshake codecs and all binary frame codecs/validators) and `src/replication/repl_transport.{h,cpp}` (owning POSIX socket utilities, unified `RecvReplFrame`, and 64 KiB CRC32 checkpoint file streaming). Move `KVOS` compact-SET WAL LogData codecs from `rocksdb_store` into `src/storage/wal_op.{h,cpp}` alongside `KVOP` v1, and wire both `KVOS` and `repl_codec.cpp` into zero-RocksDB `make spec-fuzz`.
+- **Rationale**: Fixes the trailing-slash full-sync bug structurally by giving transient disk layout a single owner, shrinks `src/command/dispatcher.h`'s public surface by ~80% while removing Redis command semantics from `src/server/server.cpp`, and makes every untrusted replication/WAL parser directly unit-testable and fuzzable without altering any D001/D005/D006 on-disk or wire formats.
+- **Alternatives Considered**:
+  - Retaining legacy `CreateCheckpoint(dir)` / `SwapFromCheckpoint(dir)` overloads alongside RAII handles: adds duplicate API surface for an internal server codebase with only 2 test callers.
+  - Linking `kvstore_command` directly to `kvstore_replication`: removes the 25-line adapter in `server.cpp`, but pulls replication threads/runtime into command unit tests.
+  - Keeping `repl_protocol` as a single file: avoids splitting files, but leaves POSIX socket helpers linked into pure parser fuzz targets.
+- **Reversal Cost**: Low to Medium (confined strictly to internal C++ module boundaries across `src/storage/`, `src/command/`, `src/server/`, and `src/replication/`; external RESP2, CLI, RocksDB, and replication wire contracts are completely unchanged).
+- **Revisit Conditions**: If a future public C++ embedding SDK requires caller-supplied checkpoint directories, or if control-plane `REPLICAOF` offloading (D005 TODO) introduces an asynchronous admin runner between `CommandPipeline` and `ReplicationControl`.

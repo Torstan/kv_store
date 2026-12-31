@@ -165,7 +165,8 @@ target_link_libraries(kvstore_command
     PRIVATE kvstore_warnings kvstore_sanitizer_flags)
 
 add_library(kvstore_replication STATIC
-    src/replication/repl_protocol.cpp
+    src/replication/repl_codec.cpp
+    src/replication/repl_transport.cpp
     src/replication/replication_manager.cpp)
 target_include_directories(kvstore_replication PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kvstore_replication
